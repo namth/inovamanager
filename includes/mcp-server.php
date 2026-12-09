@@ -26,11 +26,305 @@ class Inova_MCP_Server
     const SERVER_VERSION = '1.0.0';
 
     /**
+     * Current authenticated MCP context for the active HTTP request
+     *
+     * @var array|null
+     */
+    private static $current_auth = null;
+
+    /**
      * Initialize the MCP Server hooks
      */
     public static function init()
     {
         add_action('rest_api_init', [__CLASS__, 'register_routes']);
+    }
+
+    /**
+     * Get scoped MCP tokens table name
+     */
+    public static function get_tokens_table()
+    {
+        global $wpdb;
+        return $wpdb->prefix . 'im_mcp_tokens';
+    }
+
+    /**
+     * Check if the scoped tokens table exists
+     */
+    public static function tokens_table_exists()
+    {
+        global $wpdb;
+        $table = self::get_tokens_table();
+        return $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) === $table;
+    }
+
+    /**
+     * Ensure scoped MCP tokens table exists
+     */
+    public static function ensure_tokens_table()
+    {
+        global $wpdb;
+        $table = self::get_tokens_table();
+        if (self::tokens_table_exists()) {
+            return true;
+        }
+
+        $charset_collate = $wpdb->get_charset_collate();
+        $sql = "CREATE TABLE IF NOT EXISTS {$table} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            im_user_id INT NOT NULL,
+            token_label VARCHAR(191) NOT NULL,
+            token_prefix VARCHAR(24) NOT NULL,
+            token_hash CHAR(64) NOT NULL,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_by BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            last_used_at DATETIME NULL DEFAULT NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY uniq_token_hash (token_hash),
+            KEY idx_im_user_id (im_user_id)
+        ) {$charset_collate};";
+
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        dbDelta($sql);
+
+        return self::tokens_table_exists();
+    }
+
+    /**
+     * Resolve effective role (PARTNER or CUSTOMER) and allowed im_user_id scope
+     * dynamically from existing im_users / partner_id / service relationships.
+     */
+    public static function resolve_user_scope($im_user_id)
+    {
+        global $wpdb;
+        $im_user_id = intval($im_user_id);
+        if ($im_user_id <= 0) {
+            return null;
+        }
+
+        $users_table = $wpdb->prefix . 'im_users';
+        $hostings_table = $wpdb->prefix . 'im_hostings';
+        $maintenance_table = $wpdb->prefix . 'im_maintenance_packages';
+
+        $user = $wpdb->get_row($wpdb->prepare(
+            "SELECT id, user_code, user_type, name, email, partner_id, status FROM {$users_table} WHERE id = %d AND status = 'ACTIVE' LIMIT 1",
+            $im_user_id
+        ));
+
+        if (!$user) {
+            return null;
+        }
+
+        $managed_ids = $wpdb->get_col($wpdb->prepare(
+            "SELECT id FROM {$users_table} WHERE partner_id = %d AND status = 'ACTIVE' ORDER BY id ASC",
+            $im_user_id
+        ));
+        $managed_ids = array_values(array_unique(array_map('intval', (array) $managed_ids)));
+
+        $hosting_partner_cnt = intval($wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM {$hostings_table} WHERE partner_id = %d AND (status IS NULL OR status != 'DELETED')",
+            $im_user_id
+        )));
+        $maint_partner_cnt = intval($wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM {$maintenance_table} WHERE partner_id = %d AND (status IS NULL OR status != 'DELETED')",
+            $im_user_id
+        )));
+
+        $role = ($user->user_type === 'PARTNER' || !empty($managed_ids) || ($hosting_partner_cnt + $maint_partner_cnt) > 0)
+            ? 'PARTNER'
+            : 'CUSTOMER';
+
+        $allowed_user_ids = array_values(array_unique(array_merge([$im_user_id], $managed_ids)));
+
+        return [
+            'role' => $role,
+            'im_user_id' => $im_user_id,
+            'user_code' => $user->user_code,
+            'user_name' => $user->name,
+            'user_type' => $user->user_type,
+            'managed_user_ids' => $managed_ids,
+            'allowed_user_ids' => $allowed_user_ids
+        ];
+    }
+
+    /**
+     * Create a new scoped MCP token for an active im_users record
+     */
+    public static function create_scoped_token($im_user_id, $label = '', $created_by = 0)
+    {
+        global $wpdb;
+        $im_user_id = intval($im_user_id);
+
+        if (!self::ensure_tokens_table()) {
+            return ['success' => false, 'message' => 'Cannot initialize im_mcp_tokens table.'];
+        }
+
+        $scope = self::resolve_user_scope($im_user_id);
+        if (!$scope) {
+            return ['success' => false, 'message' => 'User không tồn tại hoặc không ở trạng thái ACTIVE.'];
+        }
+
+        $raw_token = 'inova_mcp_' . bin2hex(random_bytes(20));
+        $token_hash = hash('sha256', $raw_token);
+        $token_prefix = substr($raw_token, 0, 16);
+
+        $label = trim((string) $label);
+        if ($label === '') {
+            $label = trim(($scope['user_code'] ? $scope['user_code'] . ' - ' : '') . $scope['user_name']);
+        }
+
+        $table = self::get_tokens_table();
+        $inserted = $wpdb->insert(
+            $table,
+            [
+                'im_user_id' => $im_user_id,
+                'token_label' => mb_substr($label, 0, 191),
+                'token_prefix' => $token_prefix,
+                'token_hash' => $token_hash,
+                'is_active' => 1,
+                'created_by' => intval($created_by),
+                'created_at' => current_time('mysql'),
+                'last_used_at' => null
+            ],
+            ['%d', '%s', '%s', '%s', '%d', '%d', '%s', '%s']
+        );
+
+        if ($inserted === false) {
+            return ['success' => false, 'message' => 'Lỗi lưu token vào cơ sở dữ liệu.'];
+        }
+
+        return [
+            'success' => true,
+            'id' => intval($wpdb->insert_id),
+            'raw_token' => $raw_token,
+            'token_prefix' => $token_prefix,
+            'token_label' => $label,
+            'scope' => $scope
+        ];
+    }
+
+    /**
+     * List all scoped tokens joined with user metadata and live resolved role/scope
+     */
+    public static function list_scoped_tokens()
+    {
+        global $wpdb;
+        if (!self::ensure_tokens_table()) {
+            return [];
+        }
+
+        $table = self::get_tokens_table();
+        $users_table = $wpdb->prefix . 'im_users';
+
+        $rows = $wpdb->get_results(
+            "SELECT t.*, u.user_code, u.user_type, u.name AS user_name, u.status AS user_status
+             FROM {$table} t
+             LEFT JOIN {$users_table} u ON t.im_user_id = u.id
+             ORDER BY t.id DESC"
+        );
+
+        if (empty($rows)) {
+            return [];
+        }
+
+        foreach ($rows as $row) {
+            $scope = self::resolve_user_scope(intval($row->im_user_id));
+            $row->effective_role = $scope ? $scope['role'] : 'INACTIVE';
+            $row->managed_count = $scope ? count($scope['managed_user_ids']) : 0;
+            $row->allowed_user_ids = $scope ? $scope['allowed_user_ids'] : [];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Enable or disable a scoped token
+     */
+    public static function set_token_active($token_id, $is_active)
+    {
+        global $wpdb;
+        if (!self::tokens_table_exists()) {
+            return false;
+        }
+        $table = self::get_tokens_table();
+        return $wpdb->update(
+            $table,
+            ['is_active' => $is_active ? 1 : 0],
+            ['id' => intval($token_id)],
+            ['%d'],
+            ['%d']
+        ) !== false;
+    }
+
+    /**
+     * Permanently delete a scoped token
+     */
+    public static function delete_token($token_id)
+    {
+        global $wpdb;
+        if (!self::tokens_table_exists()) {
+            return false;
+        }
+        $table = self::get_tokens_table();
+        return $wpdb->delete($table, ['id' => intval($token_id)], ['%d']) !== false;
+    }
+
+    /**
+     * Get allowed MCP tool names for a given role (null = all tools allowed)
+     */
+    public static function get_role_allowed_tools($role)
+    {
+        switch (strtoupper((string) $role)) {
+            case 'ADMIN':
+                return null;
+
+            case 'PARTNER':
+                return [
+                    'inova_partner_managed_users',
+                    'inova_list_managed_websites',
+                    'inova_get_services_expiring',
+                    'inova_get_pending_invoices',
+                    'inova_get_websites_expiry_info',
+                    'inova_get_domain_info',
+                    'inova_get_website_info',
+                    'inova_update_domain_info',
+                    'inova_update_website_info',
+                    'inova_check_website_status',
+                    'inova_check_domain_whois'
+                ];
+
+            case 'CUSTOMER':
+                return [
+                    'inova_list_managed_websites',
+                    'inova_get_services_expiring',
+                    'inova_get_pending_invoices',
+                    'inova_get_websites_expiry_info',
+                    'inova_get_domain_info',
+                    'inova_get_website_info',
+                    'inova_check_website_status'
+                ];
+
+            default:
+                return [];
+        }
+    }
+
+    /**
+     * Check whether a tool is permitted for the given auth context
+     */
+    public static function is_tool_allowed($tool_name, $auth = null)
+    {
+        $auth = $auth ?: self::$current_auth;
+        if (!$auth) {
+            return false;
+        }
+        $allowed = self::get_role_allowed_tools($auth['role']);
+        if ($allowed === null) {
+            return true;
+        }
+        return in_array($tool_name, $allowed, true);
     }
 
     /**
@@ -113,17 +407,72 @@ class Inova_MCP_Server
             );
         }
 
-        $valid_api_key = get_option('bookorder_api_key', 'your-secure-api-key-here');
+        self::$current_auth = null;
+        $valid_api_key = (string) get_option('bookorder_api_key', 'your-secure-api-key-here');
 
-        if ($api_key !== $valid_api_key) {
-            return new WP_Error(
-                'mcp_forbidden',
-                'Invalid API key provided.',
-                ['status' => 403]
-            );
+        // 1. Master Admin API Key (backward compatible)
+        if ($valid_api_key !== '' && hash_equals($valid_api_key, $api_key)) {
+            self::$current_auth = [
+                'role' => 'ADMIN',
+                'im_user_id' => 0,
+                'user_code' => 'ADMIN',
+                'user_name' => 'Administrator',
+                'managed_user_ids' => [],
+                'allowed_user_ids' => null,
+                'token_id' => null,
+                'token_hash' => hash('sha256', $api_key)
+            ];
+            return true;
         }
 
-        return true;
+        // 2. Scoped Partner/Customer Token
+        if (self::tokens_table_exists()) {
+            global $wpdb;
+            $token_hash = hash('sha256', $api_key);
+            $table = self::get_tokens_table();
+
+            $token_row = $wpdb->get_row($wpdb->prepare(
+                "SELECT id, im_user_id, token_hash, is_active FROM {$table} WHERE token_hash = %s LIMIT 1",
+                $token_hash
+            ));
+
+            if (!$token_row || intval($token_row->is_active) !== 1) {
+                return new WP_Error(
+                    'mcp_forbidden',
+                    'Invalid or revoked MCP token.',
+                    ['status' => 403]
+                );
+            }
+
+            $scope = self::resolve_user_scope(intval($token_row->im_user_id));
+            if ($scope === null) {
+                return new WP_Error(
+                    'mcp_forbidden',
+                    'Associated user account is inactive or not found.',
+                    ['status' => 403]
+                );
+            }
+
+            $wpdb->update(
+                $table,
+                ['last_used_at' => current_time('mysql')],
+                ['id' => intval($token_row->id)],
+                ['%s'],
+                ['%d']
+            );
+
+            self::$current_auth = array_merge($scope, [
+                'token_id' => intval($token_row->id),
+                'token_hash' => $token_row->token_hash
+            ]);
+            return true;
+        }
+
+        return new WP_Error(
+            'mcp_forbidden',
+            'Invalid API key provided.',
+            ['status' => 403]
+        );
     }
 
     /**
@@ -178,6 +527,11 @@ class Inova_MCP_Server
         header('Cache-Control: no-cache, no-transform');
         header('Connection: keep-alive');
         header('X-Accel-Buffering: no');
+
+        // Bind sessionId to the authenticated token hash to prevent session hijacking
+        if (!empty(self::$current_auth['token_hash'])) {
+            set_transient('inova_mcp_sse_auth_' . $session_id, self::$current_auth['token_hash'], 120);
+        }
 
         // Build endpoint URL for client to POST messages to
         $messages_url = rest_url('inova-mcp/v1/messages?sessionId=' . urlencode($session_id));
@@ -234,6 +588,17 @@ class Inova_MCP_Server
     public static function handle_sse_message($request)
     {
         $session_id = $request->get_param('sessionId');
+        if (!empty($session_id)) {
+            $bound_hash = get_transient('inova_mcp_sse_auth_' . $session_id);
+            $cur_hash = !empty(self::$current_auth['token_hash']) ? self::$current_auth['token_hash'] : '';
+            if (empty($bound_hash) || empty($cur_hash) || !hash_equals((string) $bound_hash, (string) $cur_hash)) {
+                return new WP_REST_Response([
+                    'jsonrpc' => '2.0',
+                    'id' => null,
+                    'error' => ['code' => -32001, 'message' => 'Forbidden: SSE session does not match authenticated token']
+                ], 403);
+            }
+        }
         $raw_body = $request->get_body();
         $payload = json_decode($raw_body, true);
 
@@ -269,12 +634,24 @@ class Inova_MCP_Server
      */
     public static function handle_get_tools_info($request)
     {
+        $auth = self::$current_auth ?: [
+            'role' => 'ADMIN',
+            'im_user_id' => 0,
+            'user_name' => 'Administrator'
+        ];
+        $tools = self::get_tools_definitions($auth);
+
         return new WP_REST_Response([
             'server' => self::SERVER_NAME,
             'version' => self::SERVER_VERSION,
             'protocol' => self::PROTOCOL_VERSION,
-            'total_tools' => count(self::get_tools_definitions()),
-            'tools' => self::get_tools_definitions()
+            'auth' => [
+                'role' => $auth['role'],
+                'im_user_id' => intval($auth['im_user_id']),
+                'user_name' => $auth['user_name']
+            ],
+            'total_tools' => count($tools),
+            'tools' => $tools
         ], 200);
     }
 
@@ -402,6 +779,164 @@ class Inova_MCP_Server
                 ],
                 'isError' => true
             ];
+        }
+
+        // Resolve auth context (local stdio CLI runs without HTTP auth as ADMIN)
+        $auth = self::$current_auth ?: [
+            'role' => 'ADMIN',
+            'im_user_id' => 0,
+            'user_name' => 'Local CLI Administrator',
+            'allowed_user_ids' => null
+        ];
+
+        // Enforce role-based tool permission
+        if (!self::is_tool_allowed($tool_name, $auth)) {
+            return [
+                'content' => [
+                    [
+                        'type' => 'text',
+                        'text' => "Forbidden: Tool '{$tool_name}' is not permitted for role '{$auth['role']}'."
+                    ]
+                ],
+                'isError' => true
+            ];
+        }
+
+        if (!is_array($arguments)) {
+            $arguments = [];
+        }
+
+        // Normalize websites-expiry-info alias parameter
+        if ($tool_name === 'inova_get_websites_expiry_info' && empty($arguments['website_names']) && !empty($arguments['domain'])) {
+            $arguments['website_names'] = $arguments['domain'];
+        }
+
+        // Enforce strict data ownership scope for non-ADMIN roles
+        if ($auth['role'] !== 'ADMIN') {
+            global $wpdb;
+            $allowed_ids = !empty($auth['allowed_user_ids']) ? array_map('intval', $auth['allowed_user_ids']) : [];
+            if (empty($allowed_ids)) {
+                return [
+                    'content' => [['type' => 'text', 'text' => 'Forbidden: No permitted user scope found for this token.']],
+                    'isError' => true
+                ];
+            }
+
+            $owner_scoped_tools = [
+                'inova_list_managed_websites',
+                'inova_get_services_expiring',
+                'inova_get_pending_invoices',
+                'inova_get_websites_expiry_info',
+                'inova_get_domain_info',
+                'inova_get_website_info',
+                'inova_update_domain_info',
+                'inova_update_website_info'
+            ];
+
+            if ($tool_name === 'inova_partner_managed_users') {
+                // Force server-authenticated partner_id (ignore any caller-supplied partner_id)
+                $arguments['partner_id'] = intval($auth['im_user_id']);
+            } elseif (in_array($tool_name, $owner_scoped_tools, true)) {
+                $raw_requested = null;
+                if (isset($arguments['owner_user_id']) && $arguments['owner_user_id'] !== '') {
+                    $raw_requested = $arguments['owner_user_id'];
+                } elseif ($tool_name === 'inova_get_pending_invoices' && isset($arguments['user_id']) && $arguments['user_id'] !== '') {
+                    $raw_requested = $arguments['user_id'];
+                }
+
+                if ($raw_requested !== null) {
+                    $requested_ids = function_exists('im_parse_user_ids')
+                        ? im_parse_user_ids($raw_requested)
+                        : array_values(array_filter(array_map('intval', explode(',', (string) $raw_requested))));
+
+                    if (empty($requested_ids)) {
+                        return [
+                            'content' => [['type' => 'text', 'text' => 'Forbidden: Requested owner_user_id is outside your permitted scope.']],
+                            'isError' => true
+                        ];
+                    }
+
+                    foreach ($requested_ids as $req_id) {
+                        if (!in_array(intval($req_id), $allowed_ids, true)) {
+                            return [
+                                'content' => [['type' => 'text', 'text' => 'Forbidden: Requested owner_user_id is outside your permitted scope.']],
+                                'isError' => true
+                            ];
+                        }
+                    }
+
+                    $arguments['owner_user_id'] = implode(',', $requested_ids);
+                    unset($arguments['user_id']);
+                } else {
+                    $arguments['owner_user_id'] = implode(',', $allowed_ids);
+                    unset($arguments['user_id']);
+                }
+            } elseif ($tool_name === 'inova_check_website_status') {
+                $website_input = isset($arguments['website']) ? sanitize_text_field($arguments['website']) : '';
+                $clean_domain = preg_replace('#^https?://(www\.)?#i', '', trim($website_input));
+                $clean_domain = rtrim($clean_domain, '/');
+
+                $placeholders = implode(',', array_fill(0, count($allowed_ids), '%d'));
+                $websites_table = $wpdb->prefix . 'im_websites';
+                $hostings_table = $wpdb->prefix . 'im_hostings';
+                $maintenance_table = $wpdb->prefix . 'im_maintenance_packages';
+
+                $owned_count = intval($wpdb->get_var($wpdb->prepare(
+                    "SELECT COUNT(*)
+                     FROM {$websites_table} w
+                     LEFT JOIN {$hostings_table} h ON w.hosting_id = h.id
+                     LEFT JOIN {$maintenance_table} m ON w.maintenance_package_id = m.id
+                     WHERE w.name = %s
+                     AND (w.status IS NULL OR w.status != 'DELETED')
+                     AND (
+                         w.owner_user_id IN ({$placeholders})
+                         OR h.partner_id IN ({$placeholders})
+                         OR m.partner_id IN ({$placeholders})
+                     )",
+                    array_merge([$clean_domain], $allowed_ids, $allowed_ids, $allowed_ids)
+                )));
+
+                if ($owned_count <= 0) {
+                    return [
+                        'content' => [['type' => 'text', 'text' => "Forbidden: Website '{$clean_domain}' is not in your permitted scope."]],
+                        'isError' => true
+                    ];
+                }
+            } elseif ($tool_name === 'inova_check_domain_whois') {
+                $raw_domain = isset($arguments['domain']) ? sanitize_text_field($arguments['domain']) : '';
+                $clean_domain = preg_replace('#^https?://(www\.)?#i', '', trim($raw_domain));
+                $clean_domain = rtrim($clean_domain, '/');
+
+                $placeholders = implode(',', array_fill(0, count($allowed_ids), '%d'));
+                $domains_table = $wpdb->prefix . 'im_domains';
+                $websites_table = $wpdb->prefix . 'im_websites';
+                $hostings_table = $wpdb->prefix . 'im_hostings';
+                $maintenance_table = $wpdb->prefix . 'im_maintenance_packages';
+
+                $owned_count = intval($wpdb->get_var($wpdb->prepare(
+                    "SELECT COUNT(*)
+                     FROM {$domains_table} d
+                     LEFT JOIN {$websites_table} w ON w.domain_id = d.id
+                     LEFT JOIN {$hostings_table} h ON w.hosting_id = h.id
+                     LEFT JOIN {$maintenance_table} m ON w.maintenance_package_id = m.id
+                     WHERE d.domain_name = %s
+                     AND (d.status IS NULL OR d.status != 'DELETED')
+                     AND (
+                         d.owner_user_id IN ({$placeholders})
+                         OR w.owner_user_id IN ({$placeholders})
+                         OR h.partner_id IN ({$placeholders})
+                         OR m.partner_id IN ({$placeholders})
+                     )",
+                    array_merge([$clean_domain], $allowed_ids, $allowed_ids, $allowed_ids, $allowed_ids)
+                )));
+
+                if ($owned_count <= 0) {
+                    return [
+                        'content' => [['type' => 'text', 'text' => "Forbidden: Domain '{$clean_domain}' is not in your permitted scope."]],
+                        'isError' => true
+                    ];
+                }
+            }
         }
 
         $config = $tools[$tool_name];
@@ -930,6 +1465,14 @@ class Inova_MCP_Server
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => [
+                        'website_names' => [
+                            'type' => 'string',
+                            'description' => 'Comma-separated website names/domains (e.g. example.com,site2.com).'
+                        ],
+                        'owner_user_id' => [
+                            'type' => 'string',
+                            'description' => 'Owner user ID (auto-filled for scoped Partner/Customer tokens).'
+                        ],
                         'website_id' => [
                             'type' => 'integer',
                             'description' => 'Website ID.'
@@ -988,18 +1531,37 @@ class Inova_MCP_Server
     }
 
     /**
-     * Get tools definitions array formatted for MCP protocol (tools/list)
+     * Get tools definitions array formatted for MCP protocol (tools/list),
+     * filtered by the authenticated token's role.
      */
-    public static function get_tools_definitions()
+    public static function get_tools_definitions($auth = null)
     {
+        $auth = $auth ?: self::$current_auth;
         $registry = self::get_tools_registry();
         $definitions = [];
 
+        $allowed_tools = ($auth && isset($auth['role'])) ? self::get_role_allowed_tools($auth['role']) : null;
+        $is_scoped_role = ($auth && isset($auth['role']) && $auth['role'] !== 'ADMIN');
+
         foreach ($registry as $tool_name => $config) {
+            if ($allowed_tools !== null && !in_array($tool_name, $allowed_tools, true)) {
+                continue;
+            }
+
+            $schema = $config['inputSchema'];
+            if ($is_scoped_role && !empty($schema['required']) && is_array($schema['required'])) {
+                $filtered_req = array_values(array_diff($schema['required'], ['owner_user_id', 'partner_id']));
+                if (empty($filtered_req)) {
+                    unset($schema['required']);
+                } else {
+                    $schema['required'] = $filtered_req;
+                }
+            }
+
             $definitions[] = [
                 'name' => $tool_name,
                 'description' => $config['description'],
-                'inputSchema' => $config['inputSchema']
+                'inputSchema' => $schema
             ];
         }
 

@@ -55,7 +55,8 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_vat'])) {
             $message_type = 'success';
         } elseif ($action === 'save_webhook_settings') {
             // Save webhook settings
-            update_option('inova_webhook_url', sanitize_text_field($_POST['inova_webhook_url']));
+            update_option('inova_webhook_url', sanitize_text_field(wp_unslash($_POST['inova_webhook_url'] ?? '')));
+            update_option('inova_webhook_secret', sanitize_text_field(wp_unslash($_POST['inova_webhook_secret'] ?? '')));
             update_option('inova_webhook_enabled_renewal', isset($_POST['inova_webhook_enabled_renewal']) ? 1 : 0);
             update_option('inova_webhook_enabled_expiry', isset($_POST['inova_webhook_enabled_expiry']) ? 1 : 0);
             update_option('inova_webhook_enabled_website_status', isset($_POST['inova_webhook_enabled_website_status']) ? 1 : 0);
@@ -72,6 +73,28 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_vat'])) {
 
             $message = 'Cài đặt Webhook & Cronjob đã được lưu thành công!';
             $message_type = 'success';
+        } elseif ($action === 'test_webhook_settings') {
+            $test_url = sanitize_text_field(wp_unslash($_POST['inova_webhook_url'] ?? get_option('inova_webhook_url', '')));
+            $test_secret = sanitize_text_field(wp_unslash($_POST['inova_webhook_secret'] ?? get_option('inova_webhook_secret', '')));
+            $test_res = send_webhook_data(
+                array('source' => 'id.inova.io.vn', 'tested_at' => current_time('Y-m-d H:i:s')),
+                'test_webhook',
+                array(
+                    'webhook_url' => $test_url,
+                    'webhook_secret' => $test_secret,
+                    'return_details' => true
+                )
+            );
+            if (!empty($test_res['success'])) {
+                $sign_note = !empty($test_res['signed']) ? ' (có chữ ký HMAC-SHA256)' : ' (không ký HMAC)';
+                $message = 'Gửi thử Webhook thành công! HTTP ' . intval($test_res['status_code']) . $sign_note . '.';
+                $message_type = 'success';
+            } else {
+                $err_detail = !empty($test_res['error_message']) ? $test_res['error_message'] : 'Lỗi không xác định';
+                $resp_snippet = !empty($test_res['response_body']) ? ' - Phản hồi: ' . substr(strip_tags($test_res['response_body']), 0, 200) : '';
+                $message = 'Gửi thử Webhook thất bại (' . $err_detail . ')' . $resp_snippet;
+                $message_type = 'error';
+            }
         }
     } else {
         $message = 'Lỗi bảo mật!';
@@ -94,6 +117,7 @@ $payment_account_number_with_vat = get_option('payment_account_number_with_vat',
 
 // Get webhook settings
 $webhook_url = get_option('inova_webhook_url', 'https://ai.inova.io.vn/webhook-test/inova-manager');
+$webhook_secret = get_option('inova_webhook_secret', '');
 $webhook_enabled_renewal = get_option('inova_webhook_enabled_renewal', 1);
 $webhook_enabled_expiry = get_option('inova_webhook_enabled_expiry', 1);
 $webhook_enabled_website_status = get_option('inova_webhook_enabled_website_status', 1);
@@ -487,11 +511,9 @@ get_header();
                         <div class="tab-pane fade" id="webhook" role="tabpanel" aria-labelledby="webhook-tab">
                             <form method="post">
                                 <?php wp_nonce_field('system_settings_action', 'system_settings_nonce'); ?>
-                                <input type="hidden" name="update_vat" value="save_webhook_settings">
-
                                 <div class="alert alert-info">
                                     <i class="ph ph-info me-2"></i>
-                                    <strong>Hướng dẫn:</strong> Cấu hình webhook để gửi dữ liệu tới n8n hoặc các dịch vụ tích hợp khác khi các cronjob chạy.
+                                    <strong>Hướng dẫn:</strong> Cấu hình webhook để gửi dữ liệu tới Zalo OA (AAWS), n8n hoặc các dịch vụ tích hợp khác khi các cronjob chạy.
                                 </div>
 
                                 <div class="card border-primary mb-4">
@@ -505,9 +527,22 @@ get_header();
                                             <label for="inova_webhook_url" class="form-label fw-bold">Webhook URL <span class="text-danger">*</span></label>
                                             <input type="url" class="form-control" id="inova_webhook_url" name="inova_webhook_url" 
                                                    value="<?php echo esc_attr($webhook_url); ?>" 
-                                                   placeholder="https://ai.inova.io.vn/webhook-test/inova-manager"
+                                                   placeholder="http://zalo.oa.io.vn/api/v1/hooks/.../trigger"
                                                    required>
                                             <small class="form-text text-muted">URL đầu cuối để nhận dữ liệu webhook (POST request)</small>
+                                        </div>
+
+                                        <div class="mb-3">
+                                            <label for="inova_webhook_secret" class="form-label fw-bold">Webhook Secret (HMAC-SHA256)</label>
+                                            <div class="input-group">
+                                                <input type="password" class="form-control" id="inova_webhook_secret" name="inova_webhook_secret" 
+                                                       value="<?php echo esc_attr($webhook_secret); ?>" 
+                                                       placeholder="whs_... (để trống nếu webhook không yêu cầu chữ ký)">
+                                                <button class="btn btn-outline-secondary" type="button" onclick="var i=document.getElementById('inova_webhook_secret'); i.type=(i.type==='password'?'text':'password');">
+                                                    <i class="ph ph-eye"></i>
+                                                </button>
+                                            </div>
+                                            <small class="form-text text-muted">Khi có Secret, hệ thống tự động ký <code>HMAC-SHA256(timestamp + "." + body)</code> và gửi kèm header <code>X-AAWS-Timestamp</code>, <code>X-AAWS-Signature: sha256=...</code> và <code>Idempotency-Key</code>.</small>
                                         </div>
 
                                         <div class="row">
@@ -586,9 +621,12 @@ get_header();
                                     </div>
                                 </div>
 
-                                <div class="text-center mb-4">
-                                    <button type="submit" class="btn btn-primary btn-lg">
+                                <div class="text-center mb-4 d-flex justify-content-center gap-3 flex-wrap">
+                                    <button type="submit" name="update_vat" value="save_webhook_settings" class="btn btn-primary btn-lg">
                                         <i class="ph ph-floppy-disk me-2"></i>Lưu cấu hình Webhook
+                                    </button>
+                                    <button type="submit" name="update_vat" value="test_webhook_settings" class="btn btn-outline-success btn-lg">
+                                        <i class="ph ph-paper-plane-tilt me-2"></i>Gửi thử Webhook (Test)
                                     </button>
                                 </div>
                             </form>

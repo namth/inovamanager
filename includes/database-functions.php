@@ -2904,34 +2904,141 @@ function get_service_options($type, $user_id)
     return $html;
 }
 
-function send_webhook_data($data, $event_type = 'generic')
+function build_webhook_summary_text($data, $event_type = 'generic')
+{
+    if (is_array($data) && !empty($data['text']) && is_string($data['text'])) {
+        return $data['text'];
+    }
+
+    switch ($event_type) {
+        case 'website_status_check':
+            if (is_array($data) && !empty($data['failed_websites_markdown'])) {
+                return (string) $data['failed_websites_markdown'];
+            }
+            $failed = is_array($data) ? intval($data['total_failed'] ?? 0) : 0;
+            $checked = is_array($data) ? intval($data['total_checked'] ?? 0) : 0;
+            return "Cảnh báo giám sát website: {$failed}/{$checked} website gặp sự cố (" . current_time('Y-m-d H:i:s') . ")";
+
+        case 'renewal_invoice':
+            $inv_id = is_array($data) ? ($data['invoice_id'] ?? '') : '';
+            $cust = is_array($data) ? ($data['customer_name'] ?? '') : '';
+            $total = is_array($data) ? number_format(floatval($data['total_amount'] ?? 0), 0, ',', '.') : '0';
+            $link = is_array($data) ? ($data['invoice_link'] ?? '') : '';
+            $lines = array(
+                "Hóa đơn gia hạn mới #{$inv_id}",
+                "Khách hàng: {$cust}",
+                "Tổng tiền: {$total} VNĐ"
+            );
+            if (!empty($link)) {
+                $lines[] = "Xem hóa đơn: {$link}";
+            }
+            return implode("\n", $lines);
+
+        case 'expiry_check':
+            $domains = (is_array($data) && !empty($data['domains'])) ? $data['domains'] : array();
+            $hostings = (is_array($data) && !empty($data['hostings'])) ? $data['hostings'] : array();
+            $maint = (is_array($data) && !empty($data['maintenances'])) ? $data['maintenances'] : array();
+            $lines = array(
+                "Báo cáo dịch vụ sắp hết hạn (" . current_time('d/m/Y') . ")",
+                "- Tên miền: " . count($domains),
+                "- Hosting: " . count($hostings),
+                "- Bảo trì: " . count($maint)
+            );
+            foreach (array_slice($domains, 0, 10) as $d) {
+                $lines[] = "• Domain: " . ($d['domain_name'] ?? '') . " (Hết hạn: " . ($d['expiry_date'] ?? '') . ")";
+            }
+            foreach (array_slice($hostings, 0, 10) as $h) {
+                $lines[] = "• Hosting: " . ($h['hosting_code'] ?? '') . " (Hết hạn: " . ($h['expiry_date'] ?? '') . ")";
+            }
+            foreach (array_slice($maint, 0, 10) as $m) {
+                $lines[] = "• Bảo trì: " . ($m['order_code'] ?? '') . " (Hết hạn: " . ($m['expiry_date'] ?? '') . ")";
+            }
+            return implode("\n", $lines);
+
+        case 'test_webhook':
+            return "Kiểm tra kết nối Webhook từ Inova Manager (id.inova.io.vn) lúc " . current_time('Y-m-d H:i:s');
+
+        default:
+            return "Thông báo từ Inova Manager ({$event_type}) lúc " . current_time('Y-m-d H:i:s');
+    }
+}
+
+function send_webhook_data($data, $event_type = 'generic', $options = array())
 {
     global $wpdb;
-    $webhook_url = get_option('inova_webhook_url', '');
+    $webhook_url = array_key_exists('webhook_url', $options) ? $options['webhook_url'] : get_option('inova_webhook_url', '');
+    $webhook_secret = array_key_exists('webhook_secret', $options) ? $options['webhook_secret'] : get_option('inova_webhook_secret', '');
+    $return_details = !empty($options['return_details']);
     $logs_table = $wpdb->prefix . 'im_webhook_logs';
 
+    $webhook_url = trim((string) $webhook_url);
     if (empty($webhook_url)) {
         error_log('Webhook URL not configured');
+        if ($return_details) {
+            return array(
+                'success' => false,
+                'status_code' => null,
+                'response_body' => null,
+                'error_message' => 'Webhook URL chưa được cấu hình',
+                'signed' => false
+            );
+        }
         return false;
     }
 
-    // Prepare webhook payload
-    $payload = array(
-        'event_type' => $event_type,
-        'timestamp' => current_time('c'),
-        'data' => $data
+    $webhook_secret = trim((string) $webhook_secret);
+    $is_signed = ($webhook_secret !== '');
+
+    // Prepare webhook payload:
+    // - Signed (AAWS / Zalo OA): strict {"text": "...", "data": {...}} schema
+    // - Unsigned (n8n / generic): legacy {"event_type": "...", "timestamp": "...", "data": {...}} schema
+    if ($is_signed) {
+        $summary_text = (isset($options['text']) && $options['text'] !== '')
+            ? (string) $options['text']
+            : build_webhook_summary_text($data, $event_type);
+
+        $data_for_signed = is_array($data)
+            ? array_merge(array('event_type' => $event_type, 'timestamp' => current_time('c')), $data)
+            : array('event_type' => $event_type, 'timestamp' => current_time('c'), 'value' => $data);
+
+        $payload = array(
+            'text' => $summary_text,
+            'data' => $data_for_signed
+        );
+    } else {
+        $payload = array(
+            'event_type' => $event_type,
+            'timestamp' => current_time('c'),
+            'data' => $data
+        );
+    }
+
+    $payload_json = wp_json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+    // Prepare headers (sign with HMAC-SHA256 when webhook secret is configured)
+    $headers = array(
+        'Content-Type' => 'application/json',
     );
 
-    $payload_json = json_encode($payload);
+    if ($is_signed) {
+        $unix_ts = (string) time();
+        $signature = hash_hmac('sha256', $unix_ts . '.' . $payload_json, $webhook_secret);
+        $idempotency_key = !empty($options['idempotency_key'])
+            ? sanitize_text_field($options['idempotency_key'])
+            : ($event_type . '-' . gmdate('Y-m-d-His') . '-' . substr(md5($payload_json), 0, 8));
+
+        $headers['X-AAWS-Timestamp'] = $unix_ts;
+        $headers['X-AAWS-Signature'] = 'sha256=' . $signature;
+        $headers['Idempotency-Key'] = $idempotency_key;
+        $is_signed = true;
+    }
 
     // Send POST request to webhook
     $response = wp_remote_post($webhook_url, array(
         'method' => 'POST',
         'timeout' => 30,
         'httpversion' => '1.1',
-        'headers' => array(
-            'Content-Type' => 'application/json',
-        ),
+        'headers' => $headers,
         'body' => $payload_json,
     ));
 
@@ -2956,21 +3063,33 @@ function send_webhook_data($data, $event_type = 'generic')
         }
     }
 
-    // Insert log record into database
-    $wpdb->insert(
-        $logs_table,
-        array(
-            'event_type' => $event_type,
-            'webhook_url' => $webhook_url,
-            'payload' => $payload_json,
-            'response_code' => $status_code,
+    // Insert log record into database only if table exists
+    if ($wpdb->get_var("SHOW TABLES LIKE '{$logs_table}'") === $logs_table) {
+        $wpdb->insert(
+            $logs_table,
+            array(
+                'event_type' => $event_type,
+                'webhook_url' => $webhook_url,
+                'payload' => $payload_json,
+                'response_code' => $status_code,
+                'response_body' => $response_body,
+                'status' => $status,
+                'error_message' => $error_message,
+                'created_at' => current_time('mysql')
+            ),
+            array('%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s')
+        );
+    }
+
+    if ($return_details) {
+        return array(
+            'success' => ($status === 'SUCCESS'),
+            'status_code' => $status_code,
             'response_body' => $response_body,
-            'status' => $status,
             'error_message' => $error_message,
-            'created_at' => current_time('mysql')
-        ),
-        array('%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s')
-    );
+            'signed' => $is_signed
+        );
+    }
 
     return ($status === 'SUCCESS');
 }
@@ -3238,25 +3357,21 @@ function trigger_website_online_status_webhook($failed_websites = array(), $tota
         return;
     }
 
-    // Generate Markdown summary for notification messages (Telegram/Discord/n8n)
+    // Generate concise Markdown summary for notification messages (Telegram/Discord/Zalo/n8n)
     $markdown_lines = array();
+    $time_display = current_time('H:i d/m');
 
     if ($filtered_failed_count > 0 && $has_plugin_changes) {
-        $markdown_lines[] = "⚠️ **CẢNH BÁO GIÁM SÁT HỆ THỐNG WEBSITE & PLUGIN**";
+        $markdown_lines[] = "⚠️ **Cảnh báo hệ thống ({$time_display})**";
     } elseif ($has_plugin_changes) {
-        $markdown_lines[] = "🔌 **THÔNG BÁO: PHÁT HIỆN THAY ĐỔI PLUGIN TRÊN WEBSITE**";
+        $plugin_count = count($plugin_logs);
+        $markdown_lines[] = "🔌 **Plugin ({$plugin_count}) — {$time_display}**";
     } else {
-        $markdown_lines[] = "⚠️ **CẢNH BÁO WEBSITE MẤT KẾT NỐI / NGỪNG HOẠT ĐỘNG**";
+        $markdown_lines[] = "⚠️ **Site lỗi: {$filtered_failed_count}/{$total_checked} ({$time_display})**";
     }
-
-    $markdown_lines[] = "⏱️ **Chu kỳ:** {$interval_minutes} phút | **Thời gian:** " . current_time('Y-m-d H:i:s');
-    $markdown_lines[] = "---";
 
     // 1. Format Plugin Changes Section
     if ($has_plugin_changes) {
-        $plugin_count = count($plugin_logs);
-        $markdown_lines[] = "🔌 **CÁC THAY ĐỔI PLUGIN VỪA GHI NHẬN ({$plugin_count} sự kiện):**";
-        
         // Group plugin logs by website_name
         $grouped_logs = array();
         foreach ($plugin_logs as $pl) {
@@ -3270,56 +3385,55 @@ function trigger_website_online_status_webhook($failed_websites = array(), $tota
         foreach ($grouped_logs as $site_name => $logs) {
             $markdown_lines[] = "• **{$site_name}**";
             foreach ($logs as $log) {
-                $action_badge = 'ℹ️';
-                $action_label = $log['action'];
-                switch (strtoupper($log['action'])) {
+                $plugin_display = !empty($log['plugin_name']) ? $log['plugin_name'] : ($log['plugin_slug'] ?? 'Unknown');
+                $action = strtoupper($log['action'] ?? '');
+                $old_v = !empty($log['old_version']) ? $log['old_version'] : '';
+                $new_v = !empty($log['plugin_version']) ? $log['plugin_version'] : '';
+
+                switch ($action) {
                     case 'ACTIVATED':
-                        $action_badge = '🟢';
-                        $action_label = 'Đã kích hoạt';
+                        $line = "  🟢 Kích hoạt: `{$plugin_display}`";
                         break;
                     case 'DEACTIVATED':
-                        $action_badge = '🔴';
-                        $action_label = 'Đã vô hiệu hóa (tắt)';
+                        $line = "  🔴 Tắt: `{$plugin_display}`";
                         break;
                     case 'INSTALLED':
-                        $action_badge = '📦';
-                        $action_label = 'Đã cài mới';
+                        $ver_text = $new_v ? " (`{$new_v}`)" : '';
+                        $line = "  📦 Cài mới: `{$plugin_display}`{$ver_text}";
                         break;
                     case 'UPDATED':
-                        $action_badge = '🔄';
-                        $old_v = !empty($log['old_version']) ? $log['old_version'] : '?';
-                        $new_v = !empty($log['plugin_version']) ? $log['plugin_version'] : '?';
-                        $action_label = "Đã cập nhật ({$old_v} ➔ {$new_v})";
+                        if ($old_v && $new_v) {
+                            $ver_text = " (`{$old_v} ➔ {$new_v}`)";
+                        } elseif ($new_v) {
+                            $ver_text = " (`{$new_v}`)";
+                        } else {
+                            $ver_text = '';
+                        }
+                        $line = "  🔄 `{$plugin_display}`{$ver_text}";
                         break;
                     case 'DELETED':
-                        $action_badge = '🗑️';
-                        $action_label = 'Đã xóa';
+                        $line = "  🗑️ Xóa: `{$plugin_display}`";
+                        break;
+                    default:
+                        $line = "  ℹ️ {$action}: `{$plugin_display}`";
                         break;
                 }
 
-                $plugin_display = !empty($log['plugin_name']) ? $log['plugin_name'] : $log['plugin_slug'];
-                $performed_by = !empty($log['performed_by']) ? $log['performed_by'] : 'Hệ thống';
-                $ip_info = !empty($log['ip_address']) ? " (IP: {$log['ip_address']})" : '';
-
-                $markdown_lines[] = "  - {$action_badge} **{$action_label}:** `{$plugin_display}`";
-                $markdown_lines[] = "    *Thực hiện bởi:* `{$performed_by}`{$ip_info}";
+                $markdown_lines[] = $line;
             }
-        }
-
-        if ($filtered_failed_count > 0) {
-            $markdown_lines[] = "---";
         }
     }
 
     // 2. Format Failed Websites Section
     if ($filtered_failed_count > 0) {
-        $markdown_lines[] = "⚠️ **WEBSITE MẤT KẾT NỐI (Tổng lỗi: {$filtered_failed_count}/{$total_checked}):**";
+        if ($has_plugin_changes) {
+            $markdown_lines[] = "";
+            $markdown_lines[] = "⚠️ **Site lỗi ({$filtered_failed_count}/{$total_checked}):**";
+        }
         foreach ($filtered_failed_websites as $fw) {
-            $error_desc = !empty($fw['error_message']) ? $fw['error_message'] : ('HTTP Code ' . ($fw['http_code'] ?? 'Unknown'));
-            $markdown_lines[] = "• **{$fw['name']}** (ID: {$fw['id']})";
-            $markdown_lines[] = "  - Khách hàng: {$fw['owner_name']} ({$fw['owner_email']})";
-            $markdown_lines[] = "  - Lần cuối hoạt động: {$fw['last_seen_diff']}";
-            $markdown_lines[] = "  - Chi tiết lỗi: `{$error_desc}`";
+            $error_desc = !empty($fw['error_message']) ? $fw['error_message'] : ('HTTP ' . ($fw['http_code'] ?? 'Unknown'));
+            $last_seen = !empty($fw['last_seen_diff']) ? $fw['last_seen_diff'] : 'N/A';
+            $markdown_lines[] = "• **{$fw['name']}** — {$last_seen} (`{$error_desc}`)";
         }
     }
 

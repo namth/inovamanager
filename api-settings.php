@@ -11,6 +11,8 @@ if (!current_user_can('administrator')) {
     exit;
 }
 
+$newly_created_mcp_token = null;
+
 // Handle form submissions
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     if (isset($_POST['api_settings_nonce']) && wp_verify_nonce($_POST['api_settings_nonce'], 'api_settings_action')) {
@@ -29,6 +31,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             update_option('cloudflare_account_id', sanitize_text_field($_POST['cloudflare_account_id']));
             $notification = 'Cloudflare settings saved successfully!';
             $notification_type = 'success';
+        } elseif ($_POST['action'] === 'create_mcp_token') {
+            $target_im_user_id = isset($_POST['im_user_id']) ? intval($_POST['im_user_id']) : 0;
+            $token_label = isset($_POST['token_label']) ? sanitize_text_field(wp_unslash($_POST['token_label'])) : '';
+            if (class_exists('Inova_MCP_Server')) {
+                $res = Inova_MCP_Server::create_scoped_token($target_im_user_id, $token_label, get_current_user_id());
+                if (!empty($res['success'])) {
+                    $newly_created_mcp_token = $res;
+                    $notification = 'Đã tạo Token MCP thành công cho ' . esc_html($res['scope']['user_name']) . ' (Vai trò: ' . esc_html($res['scope']['role']) . '). Vui lòng copy token ngay vì token gốc chỉ hiển thị 1 lần!';
+                    $notification_type = 'success';
+                } else {
+                    $notification = !empty($res['message']) ? $res['message'] : 'Không thể tạo token MCP.';
+                    $notification_type = 'error';
+                }
+            }
+        } elseif ($_POST['action'] === 'toggle_mcp_token') {
+            $token_id = isset($_POST['token_id']) ? intval($_POST['token_id']) : 0;
+            $new_state = isset($_POST['new_active_state']) ? intval($_POST['new_active_state']) : 0;
+            if (class_exists('Inova_MCP_Server') && $token_id > 0) {
+                Inova_MCP_Server::set_token_active($token_id, $new_state);
+                $notification = $new_state ? 'Đã kích hoạt lại Token MCP.' : 'Đã tạm khóa Token MCP.';
+                $notification_type = 'success';
+            }
+        } elseif ($_POST['action'] === 'delete_mcp_token') {
+            $token_id = isset($_POST['token_id']) ? intval($_POST['token_id']) : 0;
+            if (class_exists('Inova_MCP_Server') && $token_id > 0) {
+                Inova_MCP_Server::delete_token($token_id);
+                $notification = 'Đã xóa Token MCP.';
+                $notification_type = 'success';
+            }
         }
     } else {
         $notification = 'Security check failed!';
@@ -41,6 +72,22 @@ $current_api_key = get_option('bookorder_api_key', '');
 // Get current Cloudflare settings
 $cloudflare_api_token = get_option('cloudflare_api_token', '');
 $cloudflare_account_id = get_option('cloudflare_account_id', '');
+
+// Load active im_users and scoped MCP tokens
+global $wpdb;
+$im_users_table = $wpdb->prefix . 'im_users';
+$im_hostings_table = $wpdb->prefix . 'im_hostings';
+$im_maint_table = $wpdb->prefix . 'im_maintenance_packages';
+$mcp_eligible_users = $wpdb->get_results("
+    SELECT u.id, u.user_code, u.user_type, u.name, u.email,
+           (SELECT COUNT(*) FROM {$im_users_table} c WHERE c.partner_id = u.id AND c.status = 'ACTIVE') AS managed_customers_count,
+           (SELECT COUNT(*) FROM {$im_hostings_table} h WHERE h.partner_id = u.id AND (h.status IS NULL OR h.status != 'DELETED')) AS partner_hostings_count,
+           (SELECT COUNT(*) FROM {$im_maint_table} m WHERE m.partner_id = u.id AND (m.status IS NULL OR m.status != 'DELETED')) AS partner_maint_count
+    FROM {$im_users_table} u
+    WHERE u.status = 'ACTIVE' AND u.user_type IN ('PARTNER', 'BUSINESS', 'INDIVIDUAL')
+    ORDER BY (u.user_type = 'PARTNER') DESC, managed_customers_count DESC, u.name ASC
+");
+$scoped_mcp_tokens = class_exists('Inova_MCP_Server') ? Inova_MCP_Server::list_scoped_tokens() : [];
 
 get_header();
 ?>
@@ -240,6 +287,211 @@ get_header();
                                             <span class="badge bg-light text-dark border">inova_list_managed_websites</span>
                                             <span class="badge bg-light text-dark border">inova_check_domain_whois</span>
                                         </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Scoped MCP Tokens per Partner / Customer -->
+                        <div class="col-12 mt-4">
+                            <div class="card border-info">
+                                <div class="card-header bg-info text-white d-flex justify-content-between align-items-center flex-wrap gap-2">
+                                    <h4 class="mb-1 mt-1"><i class="ph ph-shield-check me-2"></i> Phân quyền &amp; Cấp Token MCP theo Partner / Customer</h4>
+                                    <span class="badge bg-dark">Role-Based &amp; Owner-Scoped</span>
+                                </div>
+                                <div class="card-body">
+                                    <div class="table-responsive mb-4">
+                                        <table class="table table-sm table-bordered align-middle mb-0">
+                                            <thead class="table-light">
+                                                <tr>
+                                                    <th>Vai trò</th>
+                                                    <th>Phạm vi dữ liệu</th>
+                                                    <th>Số Tools</th>
+                                                    <th>Các nhóm chức năng được phép</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <tr>
+                                                    <td><span class="badge bg-danger">ADMIN (Master Key)</span></td>
+                                                    <td>Toàn bộ hệ thống</td>
+                                                    <td><strong>17</strong></td>
+                                                    <td>Toàn quyền (bao gồm tạo/sửa đối tác, thanh toán hóa đơn, tạo hóa đơn hàng loạt).</td>
+                                                </tr>
+                                                <tr>
+                                                    <td><span class="badge bg-primary">PARTNER</span></td>
+                                                    <td>Bản thân + toàn bộ Customer có <code>partner_id</code> hoặc hosting/bảo trì thuộc Partner</td>
+                                                    <td><strong>11</strong></td>
+                                                    <td><code>inova_partner_managed_users</code>, <code>inova_list_managed_websites</code>, <code>inova_get_services_expiring</code>, <code>inova_get_pending_invoices</code>, <code>inova_get_websites_expiry_info</code>, <code>inova_get_domain_info</code>, <code>inova_get_website_info</code>, <code>inova_update_domain_info</code>, <code>inova_update_website_info</code>, <code>inova_check_website_status</code>, <code>inova_check_domain_whois</code></td>
+                                                </tr>
+                                                <tr>
+                                                    <td><span class="badge bg-success">CUSTOMER</span></td>
+                                                    <td>Chỉ dữ liệu thuộc sở hữu của chính Customer (Read-only)</td>
+                                                    <td><strong>7</strong></td>
+                                                    <td><code>inova_list_managed_websites</code>, <code>inova_get_services_expiring</code>, <code>inova_get_pending_invoices</code>, <code>inova_get_websites_expiry_info</code>, <code>inova_get_domain_info</code>, <code>inova_get_website_info</code>, <code>inova_check_website_status</code></td>
+                                                </tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+
+                                    <?php if (!empty($newly_created_mcp_token)):
+                                        $raw_tok = $newly_created_mcp_token['raw_token'];
+                                        $tok_scope = $newly_created_mcp_token['scope'];
+                                        $rpc_url = esc_url(rest_url('inova-mcp/v1/rpc'));
+                                    ?>
+                                        <div class="alert alert-success border-success mb-4">
+                                            <h5 class="alert-heading mb-2"><i class="ph ph-key me-1"></i> Token MCP mới đã được tạo (chỉ hiển thị 1 lần duy nhất):</h5>
+                                            <p class="mb-2">
+                                                <strong>Đối tượng:</strong> <?php echo esc_html(($tok_scope['user_code'] ? $tok_scope['user_code'] . ' - ' : '') . $tok_scope['user_name']); ?>
+                                                | <strong>Vai trò:</strong> <span class="badge bg-dark"><?php echo esc_html($tok_scope['role']); ?></span>
+                                                | <strong>Phạm vi:</strong> <?php echo count($tok_scope['allowed_user_ids']); ?> tài khoản (ID: <?php echo esc_html(implode(', ', $tok_scope['allowed_user_ids'])); ?>)
+                                            </p>
+                                            <div class="input-group mb-3">
+                                                <input type="text" class="form-control fw-bold" id="new-mcp-token-value" value="<?php echo esc_attr($raw_tok); ?>" readonly>
+                                                <button class="btn btn-dark d-flex align-items-center" type="button" onclick="copyEndpoint(this)">
+                                                    <i class="ph ph-copy me-1"></i> Copy Token
+                                                </button>
+                                            </div>
+                                            <div class="row g-3">
+                                                <div class="col-md-6">
+                                                    <label class="fw-bold small">Cấu hình Antigravity / Claude Desktop (<code>mcp-remote</code>):</label>
+                                                    <pre class="bg-white p-2 border rounded text-dark mb-0" style="font-size: 11px;"><code>{
+  "mcpServers": {
+    "inova-manager": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "<?php echo $rpc_url; ?>",
+        "--header",
+        "X-API-KEY: <?php echo esc_html($raw_tok); ?>"
+      ]
+    }
+  }
+}</code></pre>
+                                                </div>
+                                                <div class="col-md-6">
+                                                    <label class="fw-bold small">Cấu hình Cursor / HTTP Client (<code>.cursor/mcp.json</code>):</label>
+                                                    <pre class="bg-white p-2 border rounded text-dark mb-0" style="font-size: 11px;"><code>{
+  "mcpServers": {
+    "inova-manager": {
+      "url": "<?php echo $rpc_url; ?>",
+      "headers": {
+        "X-API-KEY": "<?php echo esc_html($raw_tok); ?>"
+      }
+    }
+  }
+}</code></pre>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    <?php endif; ?>
+
+                                    <!-- Create Token Form -->
+                                    <form method="post" class="row g-3 align-items-end mb-4 p-3 bg-light rounded border">
+                                        <?php wp_nonce_field('api_settings_action', 'api_settings_nonce'); ?>
+                                        <input type="hidden" name="action" value="create_mcp_token">
+                                        <div class="col-md-5">
+                                            <label for="mcp_im_user_id" class="form-label fw-bold">Chọn Partner / Customer <span class="text-danger">*</span></label>
+                                            <select name="im_user_id" id="mcp_im_user_id" class="form-select" required>
+                                                <option value="">-- Chọn đối tác hoặc khách hàng --</option>
+                                                <?php foreach ($mcp_eligible_users as $u):
+                                                    $is_partner_eff = ($u->user_type === 'PARTNER' || intval($u->managed_customers_count) > 0 || (intval($u->partner_hostings_count) + intval($u->partner_maint_count)) > 0);
+                                                    $role_tag = $is_partner_eff
+                                                        ? ('PARTNER - ' . intval($u->managed_customers_count) . ' KH')
+                                                        : 'CUSTOMER';
+                                                ?>
+                                                    <option value="<?php echo intval($u->id); ?>">
+                                                        [<?php echo esc_html($role_tag); ?>] <?php echo esc_html(($u->user_code ? $u->user_code . ' - ' : '') . $u->name); ?> (ID #<?php echo intval($u->id); ?>)
+                                                    </option>
+                                                <?php endforeach; ?>
+                                            </select>
+                                        </div>
+                                        <div class="col-md-4">
+                                            <label for="mcp_token_label" class="form-label fw-bold">Nhãn gợi nhớ (tùy chọn)</label>
+                                            <input type="text" name="token_label" id="mcp_token_label" class="form-control" placeholder="VD: Cursor - Đối tác Tuấn Anh">
+                                        </div>
+                                        <div class="col-md-3">
+                                            <button type="submit" class="btn btn-primary w-100">
+                                                <i class="ph ph-plus-circle me-1"></i> Cấp Token MCP
+                                            </button>
+                                        </div>
+                                    </form>
+
+                                    <!-- Token List Table -->
+                                    <div class="table-responsive">
+                                        <table class="table table-hover table-bordered align-middle mb-0">
+                                            <thead class="table-light">
+                                                <tr>
+                                                    <th>Nhãn Token</th>
+                                                    <th>Partner / Customer</th>
+                                                    <th>Vai trò hiệu lực</th>
+                                                    <th>Phạm vi</th>
+                                                    <th>Prefix</th>
+                                                    <th>Lần dùng cuối</th>
+                                                    <th>Trạng thái</th>
+                                                    <th class="text-end">Thao tác</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <?php if (empty($scoped_mcp_tokens)): ?>
+                                                    <tr>
+                                                        <td colspan="8" class="text-center text-muted py-3">Chưa có Token MCP phân quyền nào được cấp.</td>
+                                                    </tr>
+                                                <?php else: ?>
+                                                    <?php foreach ($scoped_mcp_tokens as $tok): ?>
+                                                        <tr>
+                                                            <td><strong><?php echo esc_html($tok->token_label); ?></strong></td>
+                                                            <td>
+                                                                <?php echo esc_html(($tok->user_code ? $tok->user_code . ' - ' : '') . ($tok->user_name ?: ('User #' . $tok->im_user_id))); ?>
+                                                                <small class="d-block text-muted">im_user_id: #<?php echo intval($tok->im_user_id); ?> (<?php echo esc_html($tok->user_type ?: 'N/A'); ?>)</small>
+                                                            </td>
+                                                            <td>
+                                                                <?php if ($tok->effective_role === 'PARTNER'): ?>
+                                                                    <span class="badge bg-primary">PARTNER (11 tools)</span>
+                                                                <?php elseif ($tok->effective_role === 'CUSTOMER'): ?>
+                                                                    <span class="badge bg-success">CUSTOMER (7 tools)</span>
+                                                                <?php else: ?>
+                                                                    <span class="badge bg-secondary">INACTIVE</span>
+                                                                <?php endif; ?>
+                                                            </td>
+                                                            <td>
+                                                                <?php if ($tok->effective_role === 'PARTNER'): ?>
+                                                                    Bản thân + <?php echo intval($tok->managed_count); ?> KH
+                                                                <?php else: ?>
+                                                                    Chỉ bản thân
+                                                                <?php endif; ?>
+                                                            </td>
+                                                            <td><code><?php echo esc_html($tok->token_prefix); ?>...</code></td>
+                                                            <td><small><?php echo $tok->last_used_at ? esc_html($tok->last_used_at) : '<span class="text-muted">Chưa dùng</span>'; ?></small></td>
+                                                            <td>
+                                                                <?php if (intval($tok->is_active) === 1): ?>
+                                                                    <span class="badge bg-success">Hoạt động</span>
+                                                                <?php else: ?>
+                                                                    <span class="badge bg-warning text-dark">Đã khóa</span>
+                                                                <?php endif; ?>
+                                                            </td>
+                                                            <td class="text-end text-nowrap">
+                                                                <form method="post" class="d-inline">
+                                                                    <?php wp_nonce_field('api_settings_action', 'api_settings_nonce'); ?>
+                                                                    <input type="hidden" name="action" value="toggle_mcp_token">
+                                                                    <input type="hidden" name="token_id" value="<?php echo intval($tok->id); ?>">
+                                                                    <input type="hidden" name="new_active_state" value="<?php echo intval($tok->is_active) === 1 ? 0 : 1; ?>">
+                                                                    <button type="submit" class="btn btn-sm <?php echo intval($tok->is_active) === 1 ? 'btn-outline-warning' : 'btn-outline-success'; ?>">
+                                                                        <?php echo intval($tok->is_active) === 1 ? 'Khóa' : 'Mở khóa'; ?>
+                                                                    </button>
+                                                                </form>
+                                                                <form method="post" class="d-inline" onsubmit="return confirm('Xác nhận xóa vĩnh viễn Token MCP này?');">
+                                                                    <?php wp_nonce_field('api_settings_action', 'api_settings_nonce'); ?>
+                                                                    <input type="hidden" name="action" value="delete_mcp_token">
+                                                                    <input type="hidden" name="token_id" value="<?php echo intval($tok->id); ?>">
+                                                                    <button type="submit" class="btn btn-sm btn-outline-danger">Xóa</button>
+                                                                </form>
+                                                            </td>
+                                                        </tr>
+                                                    <?php endforeach; ?>
+                                                <?php endif; ?>
+                                            </tbody>
+                                        </table>
                                     </div>
                                 </div>
                             </div>
