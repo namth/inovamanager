@@ -3816,3 +3816,100 @@ function get_service_task_stats($service_id)
         'percentage' => $percentage
     );
 }
+
+/**
+ * AJAX: Admin fetches full MCP config & key info for a selected wp_im_users record.
+ */
+function im_get_user_mcp_config_callback()
+{
+    if (!current_user_can('administrator')) {
+        wp_send_json_error(['message' => 'Bạn không có quyền thực hiện thao tác này.'], 403);
+    }
+    if (!isset($_POST['nonce']) || !wp_verify_nonce($_POST['nonce'], 'im_mcp_user_nonce')) {
+        wp_send_json_error(['message' => 'Phiên làm việc không hợp lệ (nonce).'], 403);
+    }
+
+    $inova_user_id = isset($_POST['inova_user_id']) ? intval($_POST['inova_user_id']) : 0;
+    if ($inova_user_id <= 0) {
+        wp_send_json_error(['message' => 'Vui lòng chọn một tài khoản hợp lệ.'], 400);
+    }
+
+    $info = im_get_user_mcp_info($inova_user_id);
+    if (!$info) {
+        wp_send_json_error(['message' => 'Không tìm thấy tài khoản trong wp_im_users.'], 404);
+    }
+
+    wp_send_json_success($info);
+}
+add_action('wp_ajax_im_get_user_mcp_config', 'im_get_user_mcp_config_callback');
+
+/**
+ * AJAX: Manage MCP Key (generate, revoke, block, unblock) for a wp_im_users record.
+ */
+function im_manage_user_mcp_key_callback()
+{
+    if (!is_user_logged_in()) {
+        wp_send_json_error(['message' => 'Vui lòng đăng nhập.'], 401);
+    }
+    if (!isset($_POST['nonce']) || !wp_verify_nonce($_POST['nonce'], 'im_mcp_user_nonce')) {
+        wp_send_json_error(['message' => 'Phiên làm việc không hợp lệ (nonce).'], 403);
+    }
+
+    $is_admin = current_user_can('administrator');
+    $inova_user_id = isset($_POST['inova_user_id']) ? intval($_POST['inova_user_id']) : 0;
+    $mcp_action = isset($_POST['mcp_action']) ? sanitize_text_field($_POST['mcp_action']) : '';
+
+    if (!$is_admin) {
+        $own_inova_id = intval(get_user_inova_id(get_current_user_id()));
+        if ($own_inova_id <= 0 || $own_inova_id !== $inova_user_id) {
+            wp_send_json_error(['message' => 'Bạn chỉ có thể quản lý MCP Key của chính mình.'], 403);
+        }
+        if (!in_array($mcp_action, ['generate', 'revoke'], true)) {
+            wp_send_json_error(['message' => 'Bạn không có quyền thực hiện thao tác này.'], 403);
+        }
+        $current_info = im_get_user_mcp_info($own_inova_id);
+        if (!$current_info || $current_info['user_status'] !== 'ACTIVE') {
+            wp_send_json_error(['message' => 'Tài khoản không hoạt động.'], 403);
+        }
+        if ($mcp_action === 'generate' && $current_info['mcp_status'] === 'BLOCKED') {
+            wp_send_json_error(['message' => 'Quyền MCP của tài khoản này đang bị quản trị viên khóa.'], 403);
+        }
+    }
+
+    if ($inova_user_id <= 0) {
+        wp_send_json_error(['message' => 'Thiếu mã tài khoản.'], 400);
+    }
+
+    switch ($mcp_action) {
+        case 'generate':
+            $res = im_generate_user_mcp_key($inova_user_id);
+            $msg = 'Đã tạo MCP API Key mới thành công!';
+            break;
+        case 'revoke':
+            $res = im_set_user_mcp_status($inova_user_id, 'REVOKED');
+            $msg = 'Đã thu hồi MCP API Key thành công!';
+            break;
+        case 'block':
+            $res = im_set_user_mcp_status($inova_user_id, 'BLOCKED');
+            $msg = 'Đã khóa quyền truy cập MCP của tài khoản này!';
+            break;
+        case 'unblock':
+            $res = im_set_user_mcp_status($inova_user_id, 'ACTIVE');
+            $msg = 'Đã mở khóa quyền MCP cho tài khoản này!';
+            break;
+        default:
+            wp_send_json_error(['message' => 'Hành động không hợp lệ.'], 400);
+            return;
+    }
+
+    if (is_wp_error($res)) {
+        wp_send_json_error(['message' => $res->get_error_message()], 400);
+    }
+
+    $updated_info = im_get_user_mcp_info($inova_user_id);
+    wp_send_json_success([
+        'message' => $msg,
+        'info'    => $updated_info,
+    ]);
+}
+add_action('wp_ajax_im_manage_user_mcp_key', 'im_manage_user_mcp_key_callback');

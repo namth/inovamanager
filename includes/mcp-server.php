@@ -425,10 +425,60 @@ class Inova_MCP_Server
             return true;
         }
 
-        // 2. Scoped Partner/Customer Token
+        // 2. Per-user MCP Key stored directly on wp_im_users (independent of WP user mapping)
+        if (function_exists('im_ensure_mcp_user_columns')) {
+            im_ensure_mcp_user_columns();
+        }
+        global $wpdb;
+        $token_hash = hash('sha256', $api_key);
+        $users_table = $wpdb->prefix . 'im_users';
+        $user_row = $wpdb->get_row($wpdb->prepare(
+            "SELECT id, user_type, status, mcp_status FROM {$users_table} WHERE mcp_api_key_hash = %s LIMIT 1",
+            $token_hash
+        ));
+
+        if ($user_row) {
+            if (strtoupper((string) $user_row->status) !== 'ACTIVE') {
+                return new WP_Error(
+                    'mcp_forbidden',
+                    'User account is not active.',
+                    ['status' => 403]
+                );
+            }
+            if (strtoupper((string) $user_row->mcp_status) !== 'ACTIVE') {
+                return new WP_Error(
+                    'mcp_forbidden',
+                    'MCP access has been revoked or blocked for this account.',
+                    ['status' => 403]
+                );
+            }
+
+            $scope = self::resolve_user_scope(intval($user_row->id));
+            if ($scope === null) {
+                return new WP_Error(
+                    'mcp_forbidden',
+                    'Associated user account is inactive or not found.',
+                    ['status' => 403]
+                );
+            }
+
+            $wpdb->update(
+                $users_table,
+                ['mcp_last_used_at' => current_time('mysql')],
+                ['id' => intval($user_row->id)],
+                ['%s'],
+                ['%d']
+            );
+
+            self::$current_auth = array_merge($scope, [
+                'token_id' => null,
+                'token_hash' => $token_hash
+            ]);
+            return true;
+        }
+
+        // 3. Scoped Partner/Customer Token (legacy wp_im_mcp_tokens backward compatibility)
         if (self::tokens_table_exists()) {
-            global $wpdb;
-            $token_hash = hash('sha256', $api_key);
             $table = self::get_tokens_table();
 
             $token_row = $wpdb->get_row($wpdb->prepare(

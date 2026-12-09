@@ -1689,3 +1689,202 @@ function render_plugin_activity_logs_admin_page() {
     </script>
     <?php
 }
+
+/**
+ * Ensure MCP columns exist on wp_im_users table (safe idempotent migration).
+ */
+function im_ensure_mcp_user_columns()
+{
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    $checked = true;
+
+    global $wpdb;
+    $users_table = $wpdb->prefix . 'im_users';
+    $columns = $wpdb->get_col("SHOW COLUMNS FROM `{$users_table}`", 0);
+    if (empty($columns)) {
+        return;
+    }
+
+    if (!in_array('mcp_api_key_hash', $columns, true)) {
+        $wpdb->query("ALTER TABLE `{$users_table}` ADD COLUMN `mcp_api_key_hash` varchar(64) NULL");
+        $wpdb->query("ALTER TABLE `{$users_table}` ADD KEY `idx_mcp_api_key_hash` (`mcp_api_key_hash`)");
+    }
+    if (!in_array('mcp_api_key_enc', $columns, true)) {
+        $wpdb->query("ALTER TABLE `{$users_table}` ADD COLUMN `mcp_api_key_enc` text NULL");
+    }
+    if (!in_array('mcp_status', $columns, true)) {
+        $wpdb->query("ALTER TABLE `{$users_table}` ADD COLUMN `mcp_status` enum('ACTIVE','REVOKED','BLOCKED') NOT NULL DEFAULT 'ACTIVE'");
+    }
+    if (!in_array('mcp_last_used_at', $columns, true)) {
+        $wpdb->query("ALTER TABLE `{$users_table}` ADD COLUMN `mcp_last_used_at` datetime NULL");
+    }
+}
+
+/**
+ * Strip sensitive MCP key columns from wp_im_users row(s) before REST API output.
+ */
+function im_strip_sensitive_user_fields($row)
+{
+    if (!is_array($row)) {
+        return $row;
+    }
+    unset($row['mcp_api_key_hash'], $row['mcp_api_key_enc']);
+    return $row;
+}
+
+/**
+ * Generate a new MCP API key stored directly on wp_im_users (independent of WP user mapping).
+ */
+function im_generate_user_mcp_key($inova_user_id)
+{
+    global $wpdb;
+    im_ensure_mcp_user_columns();
+
+    $inova_user_id = intval($inova_user_id);
+    $users_table = $wpdb->prefix . 'im_users';
+
+    $user = $wpdb->get_row($wpdb->prepare(
+        "SELECT id, user_type, status, mcp_status FROM {$users_table} WHERE id = %d",
+        $inova_user_id
+    ));
+    if (!$user) {
+        return new WP_Error('user_not_found', 'Không tìm thấy tài khoản trong wp_im_users.');
+    }
+    if (strtoupper((string) $user->user_type) === 'SUPPLIER') {
+        return new WP_Error('unsupported_role', 'Tài khoản Nhà cung cấp (SUPPLIER) không hỗ trợ cấp MCP Key.');
+    }
+
+    $plain_key = 'imcp_' . bin2hex(random_bytes(24));
+    $key_hash = hash('sha256', $plain_key);
+    $key_enc = im_encrypt_password($plain_key);
+
+    $updated = $wpdb->update(
+        $users_table,
+        [
+            'mcp_api_key_hash' => $key_hash,
+            'mcp_api_key_enc'  => $key_enc,
+            'mcp_status'       => 'ACTIVE',
+        ],
+        ['id' => $inova_user_id],
+        ['%s', '%s', '%s'],
+        ['%d']
+    );
+
+    if ($updated === false) {
+        return new WP_Error('db_error', 'Không thể lưu MCP Key vào cơ sở dữ liệu.');
+    }
+
+    return $plain_key;
+}
+
+/**
+ * Update MCP status for a wp_im_users record ('ACTIVE', 'REVOKED', 'BLOCKED').
+ */
+function im_set_user_mcp_status($inova_user_id, $status)
+{
+    global $wpdb;
+    im_ensure_mcp_user_columns();
+
+    $inova_user_id = intval($inova_user_id);
+    $status = strtoupper((string) $status);
+    if (!in_array($status, ['ACTIVE', 'REVOKED', 'BLOCKED'], true)) {
+        return new WP_Error('invalid_status', 'Trạng thái MCP không hợp lệ.');
+    }
+
+    $users_table = $wpdb->prefix . 'im_users';
+    $data = ['mcp_status' => $status];
+    $formats = ['%s'];
+
+    if ($status === 'REVOKED' || $status === 'BLOCKED') {
+        $data['mcp_api_key_hash'] = null;
+        $data['mcp_api_key_enc'] = null;
+        $formats[] = '%s';
+        $formats[] = '%s';
+    }
+
+    $updated = $wpdb->update($users_table, $data, ['id' => $inova_user_id], $formats, ['%d']);
+    if ($updated === false) {
+        return new WP_Error('db_error', 'Không thể cập nhật trạng thái MCP.');
+    }
+
+    return true;
+}
+
+/**
+ * Get complete MCP configuration info for a wp_im_users record, aligned with Inova_MCP_Server roles.
+ */
+function im_get_user_mcp_info($inova_user_id)
+{
+    global $wpdb;
+    im_ensure_mcp_user_columns();
+
+    $inova_user_id = intval($inova_user_id);
+    $users_table = $wpdb->prefix . 'im_users';
+    $user = $wpdb->get_row($wpdb->prepare(
+        "SELECT id, user_code, name, email, user_type, status, mcp_api_key_hash, mcp_api_key_enc, mcp_status, mcp_last_used_at
+         FROM {$users_table}
+         WHERE id = %d",
+        $inova_user_id
+    ));
+
+    if (!$user) {
+        return null;
+    }
+
+    $plain_key = '';
+    if (!empty($user->mcp_api_key_enc)) {
+        $plain_key = im_decrypt_password($user->mcp_api_key_enc);
+    }
+
+    $effective_role = (strtoupper((string) $user->user_type) === 'PARTNER') ? 'PARTNER' : 'CUSTOMER';
+    $managed_count = 0;
+    $allowed_tools = [];
+
+    if (class_exists('Inova_MCP_Server')) {
+        $scope = Inova_MCP_Server::resolve_user_scope($inova_user_id);
+        if ($scope) {
+            $effective_role = $scope['role'];
+            $managed_count = count($scope['managed_user_ids']);
+        }
+        $allowed_tools = Inova_MCP_Server::get_role_allowed_tools($effective_role);
+        if ($allowed_tools === null) {
+            $allowed_tools = array_keys(Inova_MCP_Server::get_tools_registry());
+        }
+    }
+
+    $rpc_url = rest_url('inova-mcp/v1/rpc');
+    $sse_url = rest_url('inova-mcp/v1/sse');
+
+    $mcp_config = [
+        'mcpServers' => [
+            'inova-manager' => [
+                'url' => $rpc_url,
+                'headers' => [
+                    'X-API-KEY' => $plain_key ?: 'YOUR_MCP_API_KEY',
+                ],
+            ],
+        ],
+    ];
+
+    return [
+        'inova_user_id'   => intval($user->id),
+        'user_code'       => $user->user_code,
+        'name'            => $user->name,
+        'email'           => $user->email,
+        'user_type'       => $user->user_type,
+        'effective_role'  => $effective_role,
+        'managed_count'   => $managed_count,
+        'user_status'     => $user->status,
+        'mcp_status'      => !empty($user->mcp_status) ? $user->mcp_status : 'ACTIVE',
+        'has_key'         => !empty($plain_key),
+        'api_key'         => $plain_key,
+        'last_used_at'    => $user->mcp_last_used_at,
+        'allowed_tools'   => $allowed_tools,
+        'rpc_url'         => $rpc_url,
+        'sse_url'         => $sse_url,
+        'mcp_json_config' => json_encode($mcp_config, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+    ];
+}

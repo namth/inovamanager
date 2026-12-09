@@ -153,14 +153,16 @@ $user_type = get_inova_user_type();
 
         <!-- Account & Logout - ALL USERS -->
         <li class="nav-item nav-category">Cài đặt</li>
-        <?php if ($is_admin): ?>
-        <!-- Settings - ADMIN ONLY -->
+        <?php if ($is_admin || in_array(strtoupper((string)$user_type), ['PARTNER', 'BUSINESS', 'INDIVIDUAL'], true)): ?>
         <li class="nav-item">
             <a class="nav-link" href="<?php echo home_url('/api-settings/'); ?>">
                 <i class="menu-icon ph ph-key"></i>
-                <span class="menu-title">API Settings</span>
+                <span class="menu-title"><?php echo $is_admin ? 'API & MCP Settings' : 'Kết nối MCP / API'; ?></span>
             </a>
         </li>
+        <?php endif; ?>
+        <?php if ($is_admin): ?>
+        <!-- Settings - ADMIN ONLY -->
         <li class="nav-item">
             <a class="nav-link" href="<?php echo home_url('/system-settings'); ?>">
                 <i class="menu-icon ph ph-gear"></i>

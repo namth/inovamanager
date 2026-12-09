@@ -5,16 +5,30 @@
  * Admin page for managing API keys
  */
 
-// Ensure only administrators can access this page
-if (!current_user_can('administrator')) {
+// Ensure logged-in admin OR mapped PARTNER/BUSINESS/INDIVIDUAL user can access this page
+if (!is_user_logged_in()) {
+    wp_redirect(wp_login_url(home_url('/api-settings/')));
+    exit;
+}
+
+$is_admin = current_user_can('administrator');
+$current_inova_user = $is_admin ? null : get_inova_user(get_current_user_id());
+$allowed_non_admin_roles = ['PARTNER', 'BUSINESS', 'INDIVIDUAL'];
+
+if (!$is_admin && (!$current_inova_user || !in_array(strtoupper((string)$current_inova_user->user_type), $allowed_non_admin_roles, true))) {
     wp_redirect(home_url());
     exit;
 }
 
+if (function_exists('im_ensure_mcp_user_columns')) {
+    im_ensure_mcp_user_columns();
+}
+
+$mcp_user_nonce = wp_create_nonce('im_mcp_user_nonce');
 $newly_created_mcp_token = null;
 
-// Handle form submissions
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+// Handle form submissions (Admin only)
+if ($is_admin && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     if (isset($_POST['api_settings_nonce']) && wp_verify_nonce($_POST['api_settings_nonce'], 'api_settings_action')) {
         if ($_POST['action'] === 'generate_key') {
             // Generate new API key
@@ -79,7 +93,7 @@ $im_users_table = $wpdb->prefix . 'im_users';
 $im_hostings_table = $wpdb->prefix . 'im_hostings';
 $im_maint_table = $wpdb->prefix . 'im_maintenance_packages';
 $mcp_eligible_users = $wpdb->get_results("
-    SELECT u.id, u.user_code, u.user_type, u.name, u.email,
+    SELECT u.id, u.user_code, u.user_type, u.name, u.email, u.mcp_api_key_hash, u.mcp_status,
            (SELECT COUNT(*) FROM {$im_users_table} c WHERE c.partner_id = u.id AND c.status = 'ACTIVE') AS managed_customers_count,
            (SELECT COUNT(*) FROM {$im_hostings_table} h WHERE h.partner_id = u.id AND (h.status IS NULL OR h.status != 'DELETED')) AS partner_hostings_count,
            (SELECT COUNT(*) FROM {$im_maint_table} m WHERE m.partner_id = u.id AND (m.status IS NULL OR m.status != 'DELETED')) AS partner_maint_count
@@ -87,9 +101,188 @@ $mcp_eligible_users = $wpdb->get_results("
     WHERE u.status = 'ACTIVE' AND u.user_type IN ('PARTNER', 'BUSINESS', 'INDIVIDUAL')
     ORDER BY (u.user_type = 'PARTNER') DESC, managed_customers_count DESC, u.name ASC
 ");
-$scoped_mcp_tokens = class_exists('Inova_MCP_Server') ? Inova_MCP_Server::list_scoped_tokens() : [];
+$scoped_mcp_tokens = ($is_admin && class_exists('Inova_MCP_Server')) ? Inova_MCP_Server::list_scoped_tokens() : [];
 
 get_header();
+
+if (!$is_admin):
+    $my_mcp_info = im_get_user_mcp_info($current_inova_user->id);
+?>
+<div class="content-wrapper mt-5">
+    <div class="card card-rounded">
+        <div class="card-body">
+            <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                <div>
+                    <h3 class="display-3 mb-1"><i class="ph ph-robot me-2"></i>Kết nối MCP Server cá nhân</h3>
+                    <p class="text-muted mb-0">
+                        Tài khoản: <strong><?php echo esc_html($my_mcp_info['name']); ?></strong>
+                        (<code><?php echo esc_html($my_mcp_info['user_code']); ?></code> —
+                        <span class="badge bg-info text-dark"><?php echo esc_html($my_mcp_info['effective_role']); ?></span>)
+                    </p>
+                </div>
+                <span id="self-mcp-status-badge" class="badge <?php echo $my_mcp_info['mcp_status'] === 'BLOCKED' ? 'bg-danger' : ($my_mcp_info['has_key'] ? 'bg-success' : 'bg-secondary'); ?> fs-6">
+                    <?php echo $my_mcp_info['mcp_status'] === 'BLOCKED' ? 'ĐÃ BỊ KHÓA' : ($my_mcp_info['has_key'] ? 'ĐANG HOẠT ĐỘNG' : 'CHƯA TẠO KEY'); ?>
+                </span>
+            </div>
+
+            <div id="self-mcp-alert"></div>
+
+            <?php if ($my_mcp_info['mcp_status'] === 'BLOCKED'): ?>
+                <div class="alert alert-danger">
+                    <i class="ph ph-lock-key me-1"></i> Quyền truy cập MCP của tài khoản này đang bị quản trị viên khóa. Vui lòng liên hệ hỗ trợ để mở khóa.
+                </div>
+            <?php else: ?>
+                <div class="row g-4">
+                    <div class="col-lg-6">
+                        <div class="card border-primary h-100">
+                            <div class="card-header bg-primary text-white">
+                                <h5 class="mb-0"><i class="ph ph-key me-2"></i>MCP API Key của bạn</h5>
+                            </div>
+                            <div class="card-body">
+                                <div class="mb-3">
+                                    <label class="form-label fw-bold">API Key cá nhân:</label>
+                                    <div class="input-group">
+                                        <input type="password" class="form-control" id="self-mcp-key-input" value="<?php echo esc_attr($my_mcp_info['api_key']); ?>" placeholder="Chưa có API Key" readonly>
+                                        <button class="btn btn-outline-secondary" type="button" onclick="toggleKeyVisibility('self-mcp-key-input', this)" title="Hiện/Ẩn Key">
+                                            <i class="ph ph-eye"></i>
+                                        </button>
+                                        <button class="btn btn-secondary" type="button" onclick="copyTextFromInput('self-mcp-key-input', this)" title="Copy Key">
+                                            <i class="ph ph-copy"></i>
+                                        </button>
+                                    </div>
+                                    <small class="text-muted d-block mt-1">
+                                        Lần dùng cuối: <span id="self-mcp-last-used"><?php echo !empty($my_mcp_info['last_used_at']) ? esc_html($my_mcp_info['last_used_at']) : 'Chưa sử dụng'; ?></span>
+                                    </small>
+                                </div>
+
+                                <div class="d-flex flex-wrap gap-2 mb-3">
+                                    <button type="button" class="btn btn-success" id="btn-self-generate-mcp" data-user-id="<?php echo intval($my_mcp_info['inova_user_id']); ?>">
+                                        <i class="ph ph-key me-1"></i> <?php echo $my_mcp_info['has_key'] ? 'Tạo lại Key mới' : 'Tạo MCP Key ngay'; ?>
+                                    </button>
+                                    <button type="button" class="btn btn-outline-danger <?php echo $my_mcp_info['has_key'] ? '' : 'd-none'; ?>" id="btn-self-revoke-mcp" data-user-id="<?php echo intval($my_mcp_info['inova_user_id']); ?>">
+                                        <i class="ph ph-prohibit me-1"></i> Thu hồi Key
+                                    </button>
+                                </div>
+
+                                <div class="mb-2">
+                                    <label class="form-label fw-bold">Endpoint JSON-RPC (Khuyên dùng):</label>
+                                    <div class="input-group">
+                                        <input type="text" class="form-control" value="<?php echo esc_url($my_mcp_info['rpc_url']); ?>" readonly>
+                                        <button class="btn btn-secondary" type="button" onclick="copyEndpoint(this)"><i class="ph ph-copy"></i></button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-lg-6">
+                        <div class="card h-100">
+                            <div class="card-header bg-dark text-white d-flex justify-content-between align-items-center">
+                                <h5 class="mb-0"><i class="ph ph-code me-2"></i>Cấu hình MCP JSON (Cursor / Claude / Antigravity)</h5>
+                                <button type="button" class="btn btn-sm btn-light" onclick="copyPreContent('self-mcp-json-code', this)">
+                                    <i class="ph ph-copy me-1"></i> Copy JSON
+                                </button>
+                            </div>
+                            <div class="card-body">
+                                <pre class="bg-light p-3 border rounded text-dark mb-3" style="font-size: 12px;"><code id="self-mcp-json-code"><?php echo esc_html($my_mcp_info['mcp_json_config']); ?></code></pre>
+                                <label class="fw-bold mb-1">Danh sách Tool được phép dùng (<?php echo count($my_mcp_info['allowed_tools']); ?> tools):</label>
+                                <div class="d-flex flex-wrap gap-1">
+                                    <?php foreach ($my_mcp_info['allowed_tools'] as $t): ?>
+                                        <span class="badge bg-light text-dark border"><?php echo esc_html($t); ?></span>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            <?php endif; ?>
+        </div>
+    </div>
+</div>
+
+<script>
+function toggleKeyVisibility(inputId, btn) {
+    var input = document.getElementById(inputId);
+    if (!input) return;
+    if (input.type === 'password') {
+        input.type = 'text';
+        btn.innerHTML = '<i class="ph ph-eye-slash"></i>';
+    } else {
+        input.type = 'password';
+        btn.innerHTML = '<i class="ph ph-eye"></i>';
+    }
+}
+function copyTextFromInput(inputId, btn) {
+    var input = document.getElementById(inputId);
+    if (!input || !input.value) return;
+    navigator.clipboard.writeText(input.value);
+    var orig = btn.innerHTML;
+    btn.innerHTML = '<i class="ph ph-check"></i>';
+    setTimeout(function() { btn.innerHTML = orig; }, 1800);
+}
+function copyPreContent(codeId, btn) {
+    var el = document.getElementById(codeId);
+    if (!el) return;
+    navigator.clipboard.writeText(el.textContent);
+    var orig = btn.innerHTML;
+    btn.innerHTML = '<i class="ph ph-check me-1"></i> Đã copy';
+    setTimeout(function() { btn.innerHTML = orig; }, 1800);
+}
+function copyEndpoint(button) {
+    var input = button.previousElementSibling;
+    navigator.clipboard.writeText(input.value);
+    var orig = button.innerHTML;
+    button.innerHTML = '<i class="ph ph-check"></i>';
+    setTimeout(function() { button.innerHTML = orig; }, 1800);
+}
+jQuery(document).ready(function($) {
+    function runSelfMcpAction(actionType, userId) {
+        $('#self-mcp-alert').html('');
+        $.post('<?php echo admin_url('admin-ajax.php'); ?>', {
+            action: 'im_manage_user_mcp_key',
+            nonce: '<?php echo esc_js($mcp_user_nonce); ?>',
+            inova_user_id: userId,
+            mcp_action: actionType
+        }).done(function(res) {
+            if (!res.success) {
+                $('#self-mcp-alert').html('<div class="alert alert-danger">' + (res.data.message || 'Có lỗi xảy ra') + '</div>');
+                return;
+            }
+            var info = res.data.info;
+            $('#self-mcp-alert').html('<div class="alert alert-success">' + res.data.message + '</div>');
+            $('#self-mcp-key-input').val(info.api_key || '');
+            $('#self-mcp-json-code').text(info.mcp_json_config || '');
+            $('#self-mcp-last-used').text(info.last_used_at || 'Chưa sử dụng');
+            if (info.has_key) {
+                $('#self-mcp-status-badge').removeClass('bg-secondary bg-danger').addClass('bg-success').text('ĐANG HOẠT ĐỘNG');
+                $('#btn-self-generate-mcp').html('<i class="ph ph-key me-1"></i> Tạo lại Key mới');
+                $('#btn-self-revoke-mcp').removeClass('d-none');
+            } else {
+                $('#self-mcp-status-badge').removeClass('bg-success').addClass('bg-secondary').text('ĐÃ THU HỒI');
+                $('#btn-self-generate-mcp').html('<i class="ph ph-key me-1"></i> Tạo MCP Key ngay');
+                $('#btn-self-revoke-mcp').addClass('d-none');
+            }
+        }).fail(function() {
+            $('#self-mcp-alert').html('<div class="alert alert-danger">Không thể kết nối tới máy chủ.</div>');
+        });
+    }
+
+    $('#btn-self-generate-mcp').on('click', function() {
+        var uid = $(this).data('user-id');
+        if ($('#self-mcp-key-input').val() && !confirm('Tạo lại Key mới sẽ làm vô hiệu hóa Key cũ. Bạn chắc chắn muốn tiếp tục?')) return;
+        runSelfMcpAction('generate', uid);
+    });
+    $('#btn-self-revoke-mcp').on('click', function() {
+        var uid = $(this).data('user-id');
+        if (!confirm('Thu hồi Key sẽ ngắt kết nối AI Agent hiện tại. Bạn chắc chắn muốn thu hồi?')) return;
+        runSelfMcpAction('revoke', uid);
+    });
+});
+</script>
+<?php
+    get_footer();
+    return;
+endif;
 ?>
 
 <div class="content-wrapper mt-5">
@@ -286,6 +479,99 @@ get_header();
                                             <span class="badge bg-light text-dark border">inova_get_websites_expiry_info</span>
                                             <span class="badge bg-light text-dark border">inova_list_managed_websites</span>
                                             <span class="badge bg-light text-dark border">inova_check_domain_whois</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Per-User MCP Quick Access Manager (wp_im_users) -->
+                        <div class="col-12 mt-4">
+                            <div class="card border-success">
+                                <div class="card-header bg-success text-white d-flex justify-content-between align-items-center flex-wrap gap-2">
+                                    <h4 class="mb-0"><i class="ph ph-users-three me-2"></i>Cấp &amp; Xem nhanh MCP Server theo Tài khoản (<code>wp_im_users</code>)</h4>
+                                    <span class="badge bg-light text-dark">Độc lập với WP User &bull; Xem lại Key bất cứ lúc nào</span>
+                                </div>
+                                <div class="card-body">
+                                    <p class="text-muted">
+                                        Chọn bất kỳ <strong>Đối tác (PARTNER)</strong> hoặc <strong>Khách hàng</strong> nào bên dưới để hiển thị toàn bộ API Key, cấu hình JSON MCP sẵn sàng copy và danh sách Tool được phép dùng.
+                                    </p>
+
+                                    <div class="row g-3 align-items-end mb-3">
+                                        <div class="col-md-7">
+                                            <label for="im-mcp-user-selector" class="form-label fw-bold">Chọn tài khoản (<code>wp_im_users</code>):</label>
+                                            <select id="im-mcp-user-selector" class="form-select">
+                                                <option value="">-- Chọn khách hàng / đối tác để quản lý MCP --</option>
+                                                <?php foreach ($mcp_eligible_users as $u):
+                                                    $state_tag = ($u->mcp_status === 'BLOCKED') ? '[ĐÃ KHÓA]' : (!empty($u->mcp_api_key_hash) ? '[ĐÃ CÓ KEY]' : '[CHƯA CÓ KEY]');
+                                                ?>
+                                                    <option value="<?php echo intval($u->id); ?>">
+                                                        <?php echo esc_html("{$u->user_code} - {$u->name} ({$u->user_type}) {$state_tag}"); ?>
+                                                    </option>
+                                                <?php endforeach; ?>
+                                            </select>
+                                        </div>
+                                        <div class="col-md-5 text-md-end">
+                                            <span id="admin-mcp-user-status-badge" class="badge bg-secondary d-none fs-6"></span>
+                                        </div>
+                                    </div>
+
+                                    <div id="admin-mcp-user-alert"></div>
+                                    <div id="admin-mcp-user-loading" class="d-none text-muted py-3">
+                                        <i class="ph ph-spinner ph-spin me-1"></i> Đang tải cấu hình MCP của tài khoản...
+                                    </div>
+
+                                    <div id="admin-mcp-user-empty" class="alert alert-light border text-muted mb-0">
+                                        <i class="ph ph-info me-1"></i> Chọn một tài khoản ở danh sách trên để hiển thị toàn bộ API Key, cấu hình JSON MCP và danh sách Tool được phép dùng.
+                                    </div>
+
+                                    <div id="admin-mcp-user-panel" class="d-none">
+                                        <div class="row g-4">
+                                            <div class="col-lg-6">
+                                                <div class="mb-3">
+                                                    <label class="form-label fw-bold">MCP API Key của tài khoản:</label>
+                                                    <div class="input-group">
+                                                        <input type="text" class="form-control" id="admin-mcp-user-key" readonly placeholder="Chưa có API Key">
+                                                        <button class="btn btn-secondary" type="button" onclick="copyTextFromInput('admin-mcp-user-key', this)" title="Copy Key">
+                                                            <i class="ph ph-copy"></i>
+                                                        </button>
+                                                    </div>
+                                                    <small class="text-muted d-block mt-1">
+                                                        Email: <span id="admin-mcp-user-email">-</span> |
+                                                        Lần dùng cuối: <span id="admin-mcp-user-last-used">Chưa sử dụng</span>
+                                                    </small>
+                                                </div>
+
+                                                <div class="d-flex flex-wrap gap-2 mb-3">
+                                                    <button type="button" class="btn btn-success btn-sm" id="btn-admin-mcp-generate">
+                                                        <i class="ph ph-key me-1"></i> Tạo / Tạo lại Key
+                                                    </button>
+                                                    <button type="button" class="btn btn-warning btn-sm" id="btn-admin-mcp-revoke">
+                                                        <i class="ph ph-prohibit me-1"></i> Thu hồi Key
+                                                    </button>
+                                                    <button type="button" class="btn btn-danger btn-sm" id="btn-admin-mcp-block">
+                                                        <i class="ph ph-lock me-1"></i> Khóa quyền MCP
+                                                    </button>
+                                                    <button type="button" class="btn btn-outline-success btn-sm d-none" id="btn-admin-mcp-unblock">
+                                                        <i class="ph ph-lock-open me-1"></i> Mở khóa quyền MCP
+                                                    </button>
+                                                </div>
+
+                                                <div>
+                                                    <label class="form-label fw-bold">Danh sách Tool được phép dùng (<span id="admin-mcp-tools-count">0</span> tools):</label>
+                                                    <div id="admin-mcp-tools-list" class="d-flex flex-wrap gap-1"></div>
+                                                </div>
+                                            </div>
+
+                                            <div class="col-lg-6">
+                                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                                    <label class="form-label fw-bold mb-0">Cấu hình MCP JSON cho tài khoản này:</label>
+                                                    <button type="button" class="btn btn-sm btn-outline-primary" onclick="copyPreContent('admin-mcp-user-json', this)">
+                                                        <i class="ph ph-copy me-1"></i> Copy JSON
+                                                    </button>
+                                                </div>
+                                                <pre class="bg-light p-3 border rounded text-dark mb-0" style="font-size: 12px;"><code id="admin-mcp-user-json"></code></pre>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
@@ -685,8 +971,129 @@ function copyEndpoint(button) {
     }, 2000);
 }
 
-// Test Cloudflare Connection
+function copyTextFromInput(inputId, btn) {
+    var input = document.getElementById(inputId);
+    if (!input || !input.value) return;
+    navigator.clipboard.writeText(input.value);
+    var orig = btn.innerHTML;
+    btn.innerHTML = '<i class="ph ph-check"></i>';
+    setTimeout(function() { btn.innerHTML = orig; }, 1800);
+}
+
+function copyPreContent(codeId, btn) {
+    var el = document.getElementById(codeId);
+    if (!el) return;
+    navigator.clipboard.writeText(el.textContent);
+    var orig = btn.innerHTML;
+    btn.innerHTML = '<i class="ph ph-check me-1"></i> Đã copy';
+    setTimeout(function() { btn.innerHTML = orig; }, 1800);
+}
+
+// Test Cloudflare Connection & Admin Per-User MCP Manager
 jQuery(document).ready(function($) {
+    var selectedMcpUserId = 0;
+
+    function renderAdminUserMcp(info) {
+        selectedMcpUserId = info.inova_user_id;
+        $('#admin-mcp-user-empty').addClass('d-none');
+        $('#admin-mcp-user-panel').removeClass('d-none');
+        $('#admin-mcp-user-key').val(info.api_key || '');
+        $('#admin-mcp-user-email').text(info.email || 'N/A');
+        $('#admin-mcp-user-last-used').text(info.last_used_at || 'Chưa sử dụng');
+        $('#admin-mcp-user-json').text(info.mcp_json_config || '');
+
+        var $badge = $('#admin-mcp-user-status-badge').removeClass('d-none bg-success bg-secondary bg-danger bg-warning');
+        if (info.mcp_status === 'BLOCKED') {
+            $badge.addClass('bg-danger').text('ĐÃ KHÓA QUYỀN MCP');
+            $('#btn-admin-mcp-block').addClass('d-none');
+            $('#btn-admin-mcp-unblock').removeClass('d-none');
+            $('#btn-admin-mcp-revoke').addClass('d-none');
+        } else if (info.has_key) {
+            $badge.addClass('bg-success').text('ACTIVE — ' + info.effective_role);
+            $('#btn-admin-mcp-block').removeClass('d-none');
+            $('#btn-admin-mcp-unblock').addClass('d-none');
+            $('#btn-admin-mcp-revoke').removeClass('d-none');
+        } else {
+            $badge.addClass('bg-secondary').text('CHƯA CÓ KEY — ' + info.effective_role);
+            $('#btn-admin-mcp-block').removeClass('d-none');
+            $('#btn-admin-mcp-unblock').addClass('d-none');
+            $('#btn-admin-mcp-revoke').addClass('d-none');
+        }
+
+        var tools = info.allowed_tools || [];
+        $('#admin-mcp-tools-count').text(tools.length);
+        var html = '';
+        tools.forEach(function(t) {
+            html += '<span class="badge bg-light text-dark border">' + $('<div>').text(t).html() + '</span>';
+        });
+        $('#admin-mcp-tools-list').html(html);
+    }
+
+    $('#im-mcp-user-selector').on('change', function() {
+        var uid = parseInt($(this).val(), 10) || 0;
+        $('#admin-mcp-user-alert').html('');
+        if (!uid) {
+            selectedMcpUserId = 0;
+            $('#admin-mcp-user-panel').addClass('d-none');
+            $('#admin-mcp-user-status-badge').addClass('d-none');
+            $('#admin-mcp-user-empty').removeClass('d-none');
+            return;
+        }
+        $('#admin-mcp-user-loading').removeClass('d-none');
+        $('#admin-mcp-user-panel, #admin-mcp-user-empty').addClass('d-none');
+
+        $.post('<?php echo admin_url('admin-ajax.php'); ?>', {
+            action: 'im_get_user_mcp_config',
+            nonce: '<?php echo esc_js($mcp_user_nonce); ?>',
+            inova_user_id: uid
+        }).done(function(res) {
+            $('#admin-mcp-user-loading').addClass('d-none');
+            if (res.success) {
+                renderAdminUserMcp(res.data);
+            } else {
+                $('#admin-mcp-user-alert').html('<div class="alert alert-danger">' + (res.data.message || 'Lỗi tải dữ liệu') + '</div>');
+            }
+        }).fail(function() {
+            $('#admin-mcp-user-loading').addClass('d-none');
+            $('#admin-mcp-user-alert').html('<div class="alert alert-danger">Không thể kết nối tới máy chủ.</div>');
+        });
+    });
+
+    function runAdminMcpAction(mcpAction) {
+        if (!selectedMcpUserId) return;
+        $('#admin-mcp-user-alert').html('');
+        $.post('<?php echo admin_url('admin-ajax.php'); ?>', {
+            action: 'im_manage_user_mcp_key',
+            nonce: '<?php echo esc_js($mcp_user_nonce); ?>',
+            inova_user_id: selectedMcpUserId,
+            mcp_action: mcpAction
+        }).done(function(res) {
+            if (res.success) {
+                $('#admin-mcp-user-alert').html('<div class="alert alert-success">' + res.data.message + '</div>');
+                renderAdminUserMcp(res.data.info);
+            } else {
+                $('#admin-mcp-user-alert').html('<div class="alert alert-danger">' + (res.data.message || 'Thao tác thất bại') + '</div>');
+            }
+        }).fail(function() {
+            $('#admin-mcp-user-alert').html('<div class="alert alert-danger">Không thể kết nối tới máy chủ.</div>');
+        });
+    }
+
+    $('#btn-admin-mcp-generate').on('click', function() {
+        if ($('#admin-mcp-user-key').val() && !confirm('Tạo lại Key mới sẽ vô hiệu hóa Key cũ của tài khoản này. Tiếp tục?')) return;
+        runAdminMcpAction('generate');
+    });
+    $('#btn-admin-mcp-revoke').on('click', function() {
+        if (!confirm('Thu hồi MCP Key của tài khoản này?')) return;
+        runAdminMcpAction('revoke');
+    });
+    $('#btn-admin-mcp-block').on('click', function() {
+        if (!confirm('Khóa quyền MCP sẽ vô hiệu hóa Key hiện tại và ngăn tài khoản tự tạo lại Key. Tiếp tục?')) return;
+        runAdminMcpAction('block');
+    });
+    $('#btn-admin-mcp-unblock').on('click', function() {
+        runAdminMcpAction('unblock');
+    });
     $('#test-cloudflare-connection').on('click', function() {
         var button = $(this);
         var resultDiv = $('#cloudflare-test-result');

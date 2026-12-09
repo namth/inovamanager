@@ -419,11 +419,14 @@ function update_partner_api($request)
     );
 
     if ($result !== false) {
-        // Get the updated user data
+        // Get the updated user data (strip sensitive MCP key columns)
         $updated_user = $wpdb->get_row(
             $wpdb->prepare("SELECT * FROM $users_table WHERE id = %d", $user_id),
             ARRAY_A
         );
+        if (function_exists('im_strip_sensitive_user_fields')) {
+            $updated_user = im_strip_sensitive_user_fields($updated_user);
+        }
 
         return new WP_REST_Response(
             array(
@@ -798,6 +801,11 @@ function search_partners_api($request)
                 }
             }
         }
+    }
+
+    // Strip sensitive MCP key columns from search results
+    if (function_exists('im_strip_sensitive_user_fields') && !empty($results)) {
+        $results = array_map('im_strip_sensitive_user_fields', $results);
     }
 
     return new WP_REST_Response(

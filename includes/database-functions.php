@@ -287,6 +287,9 @@ function CreateDatabaseBookOrder()
     if (!in_array('zalo_thread_id', $user_columns)) {
         $wpdb->query("ALTER TABLE `{$usersTable}` ADD COLUMN `zalo_thread_id` varchar(255) NULL AFTER `invoice_phone`");
     }
+    if (function_exists('im_ensure_mcp_user_columns')) {
+        im_ensure_mcp_user_columns();
+    }
 
     # 12. recurring_expenses table - Quản lý chi tiêu định kỳ
     $recurring_expenses_table = $wpdb->prefix . 'im_recurring_expenses';
