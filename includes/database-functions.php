@@ -1714,24 +1714,48 @@ function check_website_online_status()
 
     error_log("Website status check completed. Checked: {$checked_count}, Failed: {$failed_count} at " . current_time('Y-m-d H:i:s'));
 
-    // Check for recent plugin activity logs within interval
-    $plugin_logs_table = $wpdb->prefix . 'im_plugin_activity_logs';
-    $recent_plugin_logs = array();
-    
-    // Check if table exists before querying
-    if ($wpdb->get_var("SHOW TABLES LIKE '{$plugin_logs_table}'") === $plugin_logs_table) {
-        $recent_plugin_logs = $wpdb->get_results($wpdb->prepare("
-            SELECT *
-            FROM {$plugin_logs_table}
-            WHERE created_at >= DATE_SUB(%s, INTERVAL %d MINUTE)
-            ORDER BY created_at DESC
-        ", $current_time_mysql, $interval_minutes), ARRAY_A);
+    // Chỉ gửi webhook ngay khi có website gặp lỗi (thông báo plugin được gom gửi tổng hợp 1 lần đầu ngày lúc 08:00)
+    if (!empty($failed_websites)) {
+        trigger_website_online_status_webhook($failed_websites, $checked_count, $failed_count, $interval_minutes, array());
+    }
+}
+
+/**
+ * Send a single daily consolidated webhook summary of all plugin changes in the last 24 hours (runs at 08:00 AM).
+ */
+function send_daily_plugin_activity_summary($force = false)
+{
+    global $wpdb;
+
+    if (!get_option('inova_webhook_enabled_website_status', 1)) {
+        return false;
     }
 
-    // Trigger webhook if there are failed websites OR recent plugin changes
-    if (!empty($failed_websites) || !empty($recent_plugin_logs)) {
-        trigger_website_online_status_webhook($failed_websites, $checked_count, $failed_count, $interval_minutes, $recent_plugin_logs);
+    $today = current_time('Y-m-d');
+    if (!$force && get_option('inova_last_plugin_summary_date', '') === $today) {
+        return false;
     }
+
+    $plugin_logs_table = $wpdb->prefix . 'im_plugin_activity_logs';
+    if ($wpdb->get_var("SHOW TABLES LIKE '{$plugin_logs_table}'") !== $plugin_logs_table) {
+        return false;
+    }
+
+    $current_time_mysql = current_time('mysql');
+    $daily_plugin_logs = $wpdb->get_results($wpdb->prepare("
+        SELECT *
+        FROM {$plugin_logs_table}
+        WHERE created_at >= DATE_SUB(%s, INTERVAL 24 HOUR)
+        ORDER BY website_name ASC, created_at DESC
+    ", $current_time_mysql), ARRAY_A);
+
+    if (empty($daily_plugin_logs)) {
+        return false;
+    }
+
+    update_option('inova_last_plugin_summary_date', $today);
+    trigger_website_online_status_webhook(array(), 0, 0, 1440, $daily_plugin_logs);
+    return true;
 }
 
 function schedule_expiry_check_cron($force_reschedule = false)
@@ -1748,6 +1772,20 @@ function schedule_expiry_check_cron($force_reschedule = false)
             $time_8am += DAY_IN_SECONDS;
         }
         wp_schedule_event($time_8am, 'daily', 'inovamanager_check_expiry_daily');
+    }
+
+    // Schedule for daily plugin activity summary (daily at 8:00 AM)
+    $plugin_summary_timestamp = wp_next_scheduled('inovamanager_plugin_summary_daily');
+    if ($force_reschedule && $plugin_summary_timestamp) {
+        wp_unschedule_event($plugin_summary_timestamp, 'inovamanager_plugin_summary_daily');
+        $plugin_summary_timestamp = false;
+    }
+    if (!$plugin_summary_timestamp) {
+        $time_8am_plugin = strtotime('08:00:00');
+        if ($time_8am_plugin <= time()) {
+            $time_8am_plugin += DAY_IN_SECONDS;
+        }
+        wp_schedule_event($time_8am_plugin, 'daily', 'inovamanager_plugin_summary_daily');
     }
 
     // Schedule for daily logs cleanup (daily at 03:00 AM)
@@ -3368,7 +3406,8 @@ function trigger_website_online_status_webhook($failed_websites = array(), $tota
         $markdown_lines[] = "⚠️ **Cảnh báo hệ thống ({$time_display})**";
     } elseif ($has_plugin_changes) {
         $plugin_count = count($plugin_logs);
-        $markdown_lines[] = "🔌 **Plugin ({$plugin_count}) — {$time_display}**";
+        $period_label = (intval($interval_minutes) >= 1440) ? ' 24h' : '';
+        $markdown_lines[] = "🔌 **Plugin{$period_label} ({$plugin_count}) — {$time_display}**";
     } else {
         $markdown_lines[] = "⚠️ **Site lỗi: {$filtered_failed_count}/{$total_checked} ({$time_display})**";
     }
@@ -3481,6 +3520,7 @@ add_action('init', 'schedule_expiry_check_cron');
 
 // Scheduled checks
 add_action('inovamanager_check_expiry_daily', 'check_and_send_expiry_emails');
+add_action('inovamanager_plugin_summary_daily', 'send_daily_plugin_activity_summary');
 add_action('inovamanager_check_website_status_cron', 'check_website_online_status');
 add_action('inovamanager_cleanup_logs_daily', 'cleanup_old_website_status_logs');
 
